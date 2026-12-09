@@ -1,0 +1,132 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/power/supply/hm,fchg-algo.yaml#
+$schema: http://devicetree.org/schemas/dtr-schema.yaml#
+
+title: hm_charger fast charge algorithm
+
+maintainers:
+  - ranxuefeng2022
+
+description: |
+  快充算法的平台设备节点: 配置 2:1/1:1(bypass) 双模式直充的策略参数。
+  算法本体无自有节拍, 由 hm_chg_engine 每拍驱动(psy "fchg_algo_psy"
+  的 FCHG_STEP 写口)。硬件标定(保护阈值/变比档/效率)归电荷泵节点,
+  本节点只放"怎么充"的策略量。
+
+properties:
+  compatible:
+    const: hm,fchg-algo
+
+  hm,fchg-cp-psy-name:
+    $ref: /schemas/types.yaml#/definitions/string
+    default: fc_main_psy
+    description: 主电荷泵 psy 名(会话锚: 安全门/窗口判定/使能)。
+
+  hm,fchg-cp2-psy-name:
+    $ref: /schemas/types.yaml#/definitions/string
+    description: |
+      从泵 psy 名(双泵并联板)。不配置 = 单泵板, 从泵管理整体不参与。
+      必须与从泵节点 charger-name 给出的名字一致。
+
+  hm,fchg-ichg-max-ma:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    default: 6000
+    description: 电池侧快充电流上限, 毫安(500..6000)。
+
+  hm,fchg-ibus-req-max-ma:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    default: 3000
+    description: 适配器电流请求上限, 毫安(1000..5700, 给 APDO 留边)。
+
+  hm,fchg-vbus-min-mv:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    default: 7000
+    description: 2:1 会话 VBUS 请求窗下限, 毫伏。
+
+  hm,fchg-vbus-max-mv:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    default: 11000
+    description: 2:1 会话 VBUS 请求窗上限, 毫伏。
+
+  hm,fchg-cv-step-ma:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    default: 200
+    description: CV 阶梯降流步长, 毫安(50..500)。
+
+  hm,fchg-tbat-min-dc:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    default: 160
+    description: 电池温度下限, 0.1°C。
+
+  hm,fchg-tbat-max-dc:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    default: 450
+    description: 电池温度上限, 0.1°C。
+
+  hm,fchg-tboard-max-dc:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    default: 600
+    description: 主板温度上限, 0.1°C。
+
+  hm,fchg-pump-add-ibus-ma:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    default: 1200
+    description: |
+      双泵加泵门: 实测 IBUS 达到(毫安)开从泵。必须低于单泵容量
+      (热分流型板可抬高)。单泵板不消费。
+
+  hm,fchg-pump-shed-ibus-ma:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    default: 800
+    description: 双泵减泵门: 实测 IBUS 低于(毫安)关从泵, 与加泵门构成迟滞。
+
+  hm,fchg-pump-imbal-ibus-ma:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    default: 1000
+    description: 主从输入电流差持续超过(毫安)判失衡, 整会话退出。
+
+  hm,fchg-bypass-enter-ma:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    default: 2000
+    description: |
+      1:1 直通切入门: 电流目标低于(毫安)切旁路模式(小电流段直通
+      更省更凉)。0 = 关闭 1:1 直通特性。
+
+  hm,fchg-bypass-return-ma:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    default: 2600
+    description: |
+      1:1 返回 2:1 的上门: 电流目标高于(毫安)切回电荷泵。与 enter
+      构成迟滞带(至少 400mA)防模式振荡。
+
+  hm,fchg-bypass-ichg-max-ma:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    default: 3000
+    description: 1:1 会话电流封顶, 毫安(直通路径电流/热设计上限)。
+
+  hm,fchg-bypass-vbus-min-mv:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    default: 3400
+    description: 1:1 会话 VBUS 请求窗下限, 毫伏(约电芯水平)。
+
+  hm,fchg-bypass-vbus-max-mv:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    default: 4900
+    description: 1:1 会话 VBUS 请求窗上限, 毫伏。
+
+required:
+  - compatible
+
+additionalProperties: false
+
+examples:
+  - |
+    fchg_algo {
+      compatible = "hm,fchg-algo";
+      hm,fchg-cp-psy-name = "fc_main_psy";
+      hm,fchg-ichg-max-ma = <6000>;
+      hm,fchg-bypass-enter-ma = <2000>;
+      hm,fchg-bypass-return-ma = <2600>;
+    };

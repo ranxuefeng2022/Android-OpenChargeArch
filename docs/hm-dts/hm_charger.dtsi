@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * hm_charger.dtsi - hm 充电框架各驱动 DT 配置集中初始化
+ *
+ * 引用 hm_charger.dts 里定义的节点 label, 按各驱动 *_parse_dt
+ * 实际解析的属性逐项配置; 未列出的属性驱动走代码缺省。
+ * 这里给出的值 = 代码缺省值(即"不配也是这些值"), 显式写出来
+ * 便于板级对照调参; 改值时注意各注释里的单位与钳位范围。
+ *
+ * 项目实例落位约定(以 项目样板 为样板): 项目 dts 只保留项目无关
+ * 的 hm 根平台节点定义; i2c 器件节点(总线归属/地址/中断脚)+
+ * 全部参数+MTK 侧接线放 arch/.../mediatek/bat_setting/
+ * hm_charger_<项目>.dtsi(与电池表同目录, 经项目 dts include
+ * 生效)。本文件保持通用模板角色: label 集是 hm_charger.dts 的
+ * 占位拓扑, 与项目实例不同, 不可直接拿来编译。
+ *
+ * 数值类属性一律真实单位(电压 mV / 电流 mA / 时间 s 或 h), 驱动
+ * init 时经 val2reg/枚举表自动取档并钳位——不要配寄存器原始编码
+ * (旧 vendor 习惯, 已废弃); 各属性的量程与取整方向见下方注释。
+ */
+
+#include <dt-bindings/gpio/gpio.h>
+
+/* ---- hm-charger(hm_charger.c parse_dt) ----
+ * 在位防抖 + BC1.2/QC 检测管线节拍 + 缺省充电参数 */
+&hm_chg {
+	/* 在位防抖: 连续 N ms 采样一致才翻转 online(单位 ms) */
+	debounce-online-ms = <100>;	/* 缺省 100 */
+	debounce-offline-ms = <500>;	/* 缺省 500; 驱动自动抬到 ≥2×settle */
+
+	/* 功率档探测: 每档电流注入后等 VBUS 稳定的步进间隔(ms),
+	 * 下限 50; offline 防抖会被抬到它的 2 倍以上 */
+	pwr-det-step-settle-ms = <200>;	/* 缺省 200 */
+
+	/* 功率档探测期间的 QC VINDPM(mV): 探测时先抬输入压降门限
+	 * 防 DP/DM 握手把轨拉垮, 钳位 4500~8500 */
+	pwr-det-qc-vindpm-mv = <7000>;	/* 缺省 7000 */
+
+	/* 各端口类型探测起始电流(mA): CDP 上限 1500, DCP/HVDCP
+	 * 上限 2000, 均按 100mA 步进取整 */
+	pwr-det-start-cdp-ma = <500>;	/* 缺省 500 */
+	pwr-det-start-dcp-ma = <500>;	/* 缺省 500 */
+	pwr-det-start-hvdcp-ma = <500>;	/* 缺省 500 */
+
+	/* 缺省充电参数(无策略层接管时的兜底值) */
+	chg-ichg-ma = <2040>;		/* 缺省 2040, mA */
+	chg-fv-mv = <4200>;		/* 缺省 4200, mV */
+	chg-iterm-ma = <200>;		/* 缺省 200, mA */
+
+	/* META(1)/ADVMETA(5) 开机插入 ICL 压 200mA(对齐 MTK
+	 * enable_meta_current_limit); u32 正向开关: 1=开(缺省) 0=关 */
+	meta-ilim-en = <1>;
+
+	/* OTG 反向输出档位不在本节点配: BOOST_EN 只由 "usb-otg-vbus"
+	 * regulator(extcon HOST 模式)开关, 输出电压/限流由主充 i2c 节点
+	 * 的 scv89601p,vboost / scv89601p,iboost 在 init 配置 */
+
+	/* VBUS 测量源: "primary"(缺省, 主充 ADC 读透)或 "auxadc"
+	 * (PMIC VCDT, 独立于充电 IC); 用 auxadc 需在板级 DTS 的本节点
+	 * 配套声明(照搬原 &charger 节点的机制):
+	 *   io-channels = <&pmic_auxadc AUXADC_VCDT>;
+	 *   io-channel-names = "pmic_vbus";
+	 * 选 auxadc 且通道不可达时自动回退 primary */
+	vbus-source = "primary";
+	vbus-divider-r1-kohm = <330>;	/* 板级分压上阻 kΩ, 缺省 330(同 MTK 原实现) */
+	vbus-divider-r2-kohm = <39>;	/* 下阻 kΩ, 缺省 39 */
+
+	/* 双泵板的从泵 psy 名(可选, 单泵板不配): 直充期间 ibus 落到
+	 * 泵 ADC 时逐泵求和用。同一字符串在三个节点各一份, 改名三处
+	 * 同改——本属性 = 从泵 sc854x 节点的 sc854x,charger_name =
+	 * &hm_fchg 节点的 hm,fchg-cp2-psy-name */
+	/* hm,cp2-psy-name = "fc_slave_psy"; */
+};
+
+/* ---- hm-battery(hm_battery.c parse_dt) ---- */
+&hm_bat {
+	poll-interval-ms = <1000>;		/* 轮询周期 ms, 缺省 1000, 下限 500 */
+	charge-full-design-mah = <5000>;	/* 设计容量 mAh, 缺省 5000 */
+
+	/* 电池侧电压/电流/温度数据源: "fg"(缺省)=MTK 电池算法 psy
+	 * (mtk_battery: VBAT 走 PMIC BATADC, 电池连接器侧/efuse 校准,
+	 * 最接近电芯; 检流电阻在电池端, 含全部充放电路径; 温度与
+	 * 算法同口径) 或 "primary"=主充 ADC(充电器 BAT 脚/主充路径);
+	 * 选 fg 且 psy 不可达/读数越界时自动回退 primary */
+	vbat-source = "fg";
+	ibat-source = "fg";
+	tbat-source = "fg";
+
+	/* 电池回路总阻抗(DCIR+板级走线, mΩ): cms 的电芯电压补偿与
+	 * 直充 IR 前馈(fchg)共用的唯一口径, 钳位 20~200。缺省 50 是
+	 * 占位值, 量产后务必换双电流法标定值(也可经 BATT_R_MOHM SET
+	 * 在线更新, 生效于下一拍 collect) */
+	hm,batt-r-mohm = <50>;
+};
+
+/* ---- hm-chg-engine(hm_chg_engine.c) ----
+ * 无 DT 配置项(compatible only), 感知/查询周期编译期固定:
+ * 在位 1000ms / 不在位 10000ms (HM_ENG_PERIOD_*); 关机看护在
+ * cms(经②查询驱动), 见 &hm_cms */
+&hm_engine {
+};
+
+/* ---- hm-cms(hm_cms_core.c parse_dt) ---- */
+&hm_cms {
+	/* 满充参数兜底(仅当框架 fv/iterm votable 尚无仲裁结果时生效;
+	 * 直充算法的 CV 点/截止判据优先取 votable 值) */
+	hm,cms,fv-mv = <4200>;		/* 缺省 4200 */
+	hm,cms,iterm-ma = <200>;	/* 缺省 200 */
+
+	/* 低电硬底看护(经引擎②查询驱动)的 OCV 底线(mV): 连续拍 OCV
+	 * 估计(vbat_cell)低于此值且净放电且 soc≤0 → 内核直接
+	 * kernel_power_off(Android 失灵的最后防线, 阈值取电池规格书
+	 * 硬底, 刻意低于 Android 的 1% 决策线, 避免与正常决策打架);
+	 * 缺省 3250 */
+	hm,cms,batt-floor-mv = <3250>;
+
+	/* 温升限流表(6 张 = tbat/tboard × 普充/快充亮屏/快充灭屏):
+	 * 参数按功率档二选一, 见 bat_setting/hm_charger_thermal_33w.dtsi
+	 * 与 hm_charger_thermal_44w.dtsi——项目 dtsi 的本节点内 include
+	 * 选定档位(本模板纯参考不编译, 不直接 include; 未配置/格式错
+	 * 回落 hm_cms.h 里按 HM_CMS_PWR_LEVEL 选定的代码缺省套) */
+};
+
+/* ---- hm-fchg-algo(hm_fchg_algo.c parse_dt) ----
+ * 直充算法本体: 进入/退出完全听引擎("fchg_algo_psy" 的 FCHG_STEP),
+ * 这里只配能力边界与温度门限 */
+&hm_fchg_algo {
+	/* 电荷泵 psy 名(与 sc854x.c 的 charger_name 一致) */
+	hm,fchg-cp-psy-name = "fc_main_psy";	/* 缺省同名 */
+
+	/* 电池侧直充电流上限(mA): 三限流取小后再与它取小,
+	 * 钳位 500~6000, 缺省 6000 */
+	hm,fchg-ichg-max-ma = <6000>;
+
+	/* PPS 请求电压区间(mV): 下限钳到 >=5000, 上限缺省 11000 */
+	hm,fchg-vbus-min-mv = <7000>;
+	hm,fchg-vbus-max-mv = <11000>;
+
+	/* 线缆+路径初始阻抗估计(mΩ): 上机后算法按实测在线修正,
+	 * 此处只是首拍前馈值, 钳位 20~500, 缺省 100 */
+	hm,fchg-cable-mohm = <100>;
+
+	/* CV 阶梯降流步长(mA/档), 钳位 50~500, 缺省 200;
+	 * 取小=截止更平滑更慢, 取大=更快到截止电流 */
+	hm,fchg-cv-step-ma = <200>;
+
+	/* 温度门限(0.1°C, 带符号): 超范围不进入/退出直充;
+	 * 缺省 0~450(电池 0~45°C) / 主板 <450(45°C) */
+	hm,fchg-tbat-min-dc = <0>;
+	hm,fchg-tbat-max-dc = <450>;
+	hm,fchg-tboard-max-dc = <450>;
+};
+
+/* ---- hm-mtk-tcpc(hm_mtk_tcpc.c parse_dt) ---- */
+&hm_fchg {
+	/* mt6xx tcpc 设备名, 与 tcpc 驱动注册名一致 */
+	tcpc-name = "type_c_port0";	/* 缺省 "type_c_port0" */
+};
+
+/* ---- scv89601p 主充(scv89601p.c parse_dt) ----
+ * 中断脚缺失驱动直接报错(不降级), 必须配 */
+&scv89601p {
+	/* 中断脚: 换实际 GPIO; 高低电平触发方式按原理图
+	 * (GPIO_ACTIVE_LOW 常见, 示例脚号 25 以原理图为准) */
+	scv89601p,intr-gpio = <&pio 25 GPIO_ACTIVE_LOW>;
+
+	/* 本驱动注册的 psy 名(hm-charger 按 strcmp 找主充) */
+	scv89601p,charger_name = "primary_chg_psy";	/* 缺省同名 */
+
+	scv89601p,adc-cache-ttl-ms = <100>;	/* ADC 缓存有效期 ms, 缺省 100 */
+	scv89601p,poll-period-ms = <5000>;	/* 无中断时轮询周期 ms, 缺省 5000 */
+
+	/* 输入过压保护档(寄存器原值: 0=6V 1=11V 2=12V 3=14V):
+	 * 取 11V——本框架合法电压上限为 QC 9V(+容差~9.5V)与 PPS
+	 * 2*vbat+250(<=~9.9V), 11V 仍有 >1V 裕量, 且能拦住适配器
+	 * 错到 12V 档的故障; 上机若见 9V 切换/热插拔振铃误触发
+	 * (fault: vbus_ovp=1), 放宽回 <2>(12V) */
+	scv89601p,vac-ovp = <1>;
+
+	/* ---- 数值配置(默认全部保持 POR, 需要时逐项解开; 真实单位,
+	 * 驱动 val2reg/枚举表自动取档+钳位, 取整方向见注释) ----
+	 * scv89601p,pfm-dis = <0>;		// PFM 模式禁止(0/1)
+	 * scv89601p,vsys-min = <3500>;		// mV, 2600~3700 枚举就近取档
+	 * scv89601p,vbat-low-otg = <2600>;	// mV, 2600/2800
+	 * scv89601p,ipre-chg = <120>;		// mA, 60~1920/60 向下取档
+	 * scv89601p,itrickle = <50>;		// mA, 50/100 就近取档
+	 * scv89601p,itermination = <120>;	// mA, 60~960/60 向下取档
+	 * scv89601p,vbat-reg-mv = <4200>;	// mV, 恒压调节点(CV/浮充电压,
+	 *					//   即电池规格书"充电截止电压"),
+	 *					//   3530~4800/10 向下取档
+	 * scv89601p,vrechg-volt = <100>;	// mV, 100~400/100 向下取档
+	 * scv89601p,wdt-timer = <0>;		// s, 0=关, 40/80/160 向上取档
+	 *				//   (开启时驱动 poll 轮询自动喂狗,
+	 *				//    休眠自动关/resume 重开; 要求
+	 *				//    poll-period-ms < 本窗口)
+	 * scv89601p,en-safety-timer = <1>;	// 安全定时器使能(0/1)
+	 * scv89601p,charge-timer = <5>;	// h, 5/8/12/24 向上取档
+	 * scv89601p,vac-ovp = <12000>;		// mV, 6000/11000/12000/14000 向上取档
+	 * scv89601p,iboost = <900>;		// mA, 500/900/1300/1500/2100/2500/2900/3000 向下取档
+	 * scv89601p,vboost = <5100>;		// mV, 3900~9600/100 向下取档
+	 * scv89601p,vindpm-track = <0>;	// VINDPM 跟踪使能(0/1)
+	 * scv89601p,vindpm-int-mask = <0>;	// VINDPM 中断屏蔽(0/1)
+	 * scv89601p,iindpm-int-mask = <0>;	// IINDPM 中断屏蔽(0/1)
+	 * scv89601p,auto-dpdm-en = <0>;	// 自动 DP/DM 检测使能(0/1)
+	 *
+	 * 四项驱动强制接管, 写了只打告警, 别配:
+	 * scv89601p,hvdcp-en —— QC 握手归框架手动时序(set_hvdcp);
+	 * scv89601p,iindpm-update-dis —— 强制 1(禁止芯片自动改写
+	 *   IINDPM): ICL 的唯一所有者是 hm-charger 的 icl votable;
+	 * scv89601p,auto-dpdm-en —— 强制 0: 插入自动 DPDM 检测与
+	 *   框架 forced BC1.2 管线互斥(det_done 读清位争抢);
+	 * scv89601p,vindpm-track —— 强制 0: 硬件 VBAT 跟踪会顶掉
+	 *   框架 vindpm votable 的布防(含 QC 相位高门限)。
+	 * 另: scv89601p,vac-ovp <= 6000 与 QC 9V 探测冲突,
+	 * 要用 QC 必须 >= 11000。
+	 */
+};
+
+/* ---- sc8548d 电荷泵(sc854x.c parse_dt) ----
+ * 无 irq-gpio 时驱动告警并进无事件轮询模式(不报错) */
+&sc8548d {
+	/* 中断脚: 无则靠 poll-period-ms 轮询(示例脚号 72) */
+	sc854x,irq-gpio = <&pio 72 GPIO_ACTIVE_LOW>;
+
+	/* 本驱动注册的 psy 名(hm-charger 直充取数按名找) */
+	sc854x,charger_name = "fc_main_psy";	/* 缺省同名 */
+
+	sc854x,poll-period-ms = <5000>;	/* 无中断时轮询周期 ms, 缺省 5000 */
+
+	/* ---- 保护阈值(真实单位, 越界驱动自行钳位) ----
+	 * 属性名必须带 "sc854x," 前缀, 驱动按前缀解析 */
+	sc854x,bat-ovp-threshold = <4650>;	/* 电池 OVP, mV, 缺省 4650 */
+	sc854x,bat-ocp-threshold = <6500>;	/* 电池 OCP, mA, 缺省 6500 */
+	sc854x,ac-ovp-threshold = <17000>;	/* VAC OVP, mV, 缺省 17000(上限) */
+	sc854x,bus-ovp-threshold = <12350>;	/* VBUS OVP, mV, 缺省 12350(上限) */
+	sc854x,bus-ocp-threshold = <5700>;	/* IBUS OCP, mA, 缺省 5700(上限) */
+
+	/* 电流采样电阻: 0=5mΩ(外置常规) 1=2mΩ(大电流板),
+	 * 影响所有 mA 读数与 OCP 档换算 */
+	sc854x,sense-resistor = <0>;	/* 缺省 0 */
+
+	/* IBUS 欠流(UCP_FALL)去毛刺档: 0=10us(芯片 POR) 1=5ms 2=50ms
+	 * 3=500ms。UCP 阈值只有 10~100mA, POR 的 10us 档会把 PPS 逐
+	 * tick 调压/换档的输入电流瞬态凹陷误判成欠流, 硬件清 CHG_EN
+	 * 停泵——直充项目缺省取 1(5ms); 要回 POR 行为显式配 0 */
+	sc854x,ibus-ucp-deglitch = <1>;	/* 缺省 1(5ms), 非 POR */
+
+	/* 工作模式: 0=2:1(直充常规) 1=1:1(旁路) */
+	sc854x,work-mode = <0>;		/* 缺省 0(2:1) */
+
+	/* 多泵组网角色: 0=standalone 1=master 2=slave;
+	 * 单泵板保持 0, 双泵板 master+slave 各配各的 */
+	sc854x,role = <0>;		/* 缺省 0(standalone) */
+
+	/* ---- 可选项(默认不配, 保持 POR/驱动缺省) ----
+	 * sc854x,ss-timeout = <0>;	// 软启动超时档 0~7; 不配保持 POR
+	 * sc854x,fsw-set = <0>;	// 开关频率档 0~7(PDF 编码); 不配保持 POR
+	 * sc854x,force-vac-ok;		// 强制 VAC OK(适配器在位判定旁路)
+	 * 7 个 *-disable 布尔(误接保护类, 默认全不拉):
+	 * sc854x,bat-ovp-disable / bat-ocp-disable / bus-ovp-disable /
+	 * sc854x,bus-ocp-disable / ac-ovp-disable /
+	 * sc854x,bat-uvlo-disable / ss-timeout-disable
+	 */
+};

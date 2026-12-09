@@ -1,0 +1,40 @@
+# hm_charger 框架的 CONFIG 门控.
+#
+# 两级开关:
+#   HM_CHG_ARCH      自定义 hm 充电框架总开关(hm-* 全部子模块);
+#   HM_CHG_ARCH_MTK  MTK 平台胶水(hm_mtk_tcpc: hm 框架对 MTK
+#                    typec/tcpc 协议栈的接线, 依赖 tcpc_aw 头文件),
+#                    独立可关 —— 换平台时关掉它, 框架其余部分
+#                    平台无关照常编译(PPS/协议选择自动降级为
+#                    非 PD 路径, psy "hm_tcpc" 不存在即走 5V/QC).
+
+config HM_CHG_ARCH
+	tristate "hm charger framework"
+	default n
+	help
+	  Say Y to enable the hm (custom) charging framework:
+	  hm-charger (usb psy hub), hm-chg-engine (state machine),
+	  hm-cms (policy service), hm-battery (battery psy),
+	  charging IC drivers (scv89601p buck, sc8548d charge pump)
+	  and the shared hm-common support library.
+
+	  Say M to build every probe driver as its own loadable
+	  module: hm_common.ko (support library, exports voter +
+	  hm_event symbols; load it first when insmod by hand),
+	  hm_charger.ko, hm_chg_engine.ko, hm_cms.ko,
+	  hm_battery.ko, hm_fchg_algo.ko (PPS + 2:1 charge-pump
+	  fast-charge algorithm), scv89601p.ko, sc8548d.ko (and
+	  hm_mtk_tcpc.ko under HM_CHG_ARCH_MTK).
+
+config HM_CHG_ARCH_MTK
+	tristate "hm charger MTK platform glue"
+	default n
+	depends on HM_CHG_ARCH
+	help
+	  Say Y to enable the MTK platform glue of the hm charging
+	  framework: hm_mtk_tcpc (psy "hm_tcpc"), which wires the
+	  framework's PPS/protocol control onto the MTK typec/tcpc
+	  protocol stack (tcpc_aw variant headers).
+
+	  Disable on other platforms; the rest of the framework is
+	  platform independent and builds without this.

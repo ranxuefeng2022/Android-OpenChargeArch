@@ -1,0 +1,12 @@
+NOTICE
+======
+
+本仓库包含以下第三方衍生组件:
+
+hm-common/voter.c
+  移植自 Qualcomm Technologies 的 pmic-voter(drivers/soc/qcom/...,
+  upstream)。原始版权: Copyright (c) 2015-2017, 2019 The Linux
+  Foundation, GPL-2.0。相对 upstream 的改动清单见该文件头注
+  (生命周期加固/重试语义/EXPORT_SYMBOL_GPL/裁剪 debugfs)。
+
+其余组件(框架/算法/芯片驱动)为原创实现, 详见各文件版权头。

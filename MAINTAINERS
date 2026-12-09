@@ -1,0 +1,22 @@
+hm_charger — Linux 充电框架(charger framework)
+================================================
+
+M:	ranxuefeng2022 <维护者邮箱待填>
+L:	(无邮件列表, 直接联系维护者)
+S:	Maintained
+F:	*
+
+目录地图
+--------
+hm-common/         跨模块契约(psy 属性/votable/事件总线/纯函数库)
+hm-charger/        中心枢纽: 检测管线/协议选择/OTG/测量源(hub+usb psy)
+hm-chg-engine/     唯一节拍源: 感知-查询-计算-执行四阶段循环
+hm-cms/            充电管理服务(温区限流/FFC 查表, 无线程)
+hm-fchg/           快充算法(宿主可测状态机 + psy 胶水 + 协议适配器)
+hm-chgic/          芯片驱动(主充 buck / 电荷泵, 纯硬件接口层)
+hm-battery/        battery psy(FG 采集/状态对账/满充锁存)
+hm-sysfs/          用户态接口层(产线/调试)
+tests/             宿主单测(make check)
+docs/              架构文档 / DT bindings
+
+补丁流程见 CONTRIBUTING.md。

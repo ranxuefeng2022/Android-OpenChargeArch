@@ -1,0 +1,187 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/power/supply/southchip,sc8548d.yaml#
+$schema: http://devicetree.org/schemas/dtr-schema.yaml#
+
+title: Southchip SC8548D 8A switched-capacitude direct charger
+
+maintainers:
+  - ranxuefeng2022
+
+description: |
+  2:1 / 1:1(bypass) 双模式开关电容直充 IC, 内置全部功率 FET。
+  2:1 模式 VOUT ~= VBUS/2; 1:1 旁路模式导通管直通(VBUS ~= VOUT)。
+  模式切换(MODE 位)仅 CHG_EN=0 时可写, 且 1:1 下 VBUS_OVP 实际阈值
+  为设定值一半 —— 驱动在 MODE 写入时按目标模式自动重配输入侧保护。
+  支持两颗并联(主/从), 经 role 属性区分。
+
+properties:
+  compatible:
+    enum:
+      - sc,sc8548d
+      - sc,sc854x-standalone
+      - sc,sc854x-master
+      - sc,sc854x-slave
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+  sc854x,irq-gpio:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: |
+      INT 引脚 GPIO 编号(legacy gpio 号, 推荐改用 interrupts +
+      interrupt-parent 描述)。缺省进入无中断模式(周期轮询兜底)。
+
+  sc854x,poll-period-ms:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    default: 5000
+    description: |
+      对账轮询周期(毫秒), 作为窄脉冲中断丢失的兜底。泵空闲时自动
+      降为 30s 慢轮。0 关闭轮询。
+
+  sc854x,bat-ovp-threshold:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    default: 4650
+    description: 电池侧 OVP 阈值, 毫伏(3500..5075, 25mV 步进)。
+
+  sc854x,bat-ocp-threshold:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    default: 6500
+    description: 电池侧 OCP 阈值, 毫安(2000..8300, 100mA 步进)。
+
+  sc854x,ac-ovp-threshold:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    default: 17000
+    description: |
+      VAC 侧 OVP 阈值, 毫伏(11000..17000 步进 1000, 特例 6500)。
+      POR 缺省 6.5V 会拦掉 9~11V 快充输入, 必须重配, 故驱动
+      init 顶格重写。
+
+  sc854x,bus-ovp-threshold:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    default: 12350
+    description: 2:1 模式输入侧 OVP 阈值, 毫伏(6000..12350, 50mV 步进)。
+
+  sc854x,bus-ocp-threshold:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    default: 5700
+    description: 2:1 模式输入侧 OCP 阈值, 毫安(1200..5700, 300mA 步进, 向上取档)。
+
+  sc854x,bypass-bus-ovp-threshold:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    default: 5000
+    description: |
+      1:1 旁路模式输入侧 OVP "实际"阈值, 毫伏(3000..6175 —— 写入时
+      驱动翻倍补偿 1:1 模式下实际阈值减半的硬件行为)。随 MODE 写入
+      自动切换。
+
+  sc854x,bypass-bus-ocp-threshold:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    default: 3300
+    description: 1:1 旁路模式输入侧 OCP 阈值, 毫安(1200..5700)。随 MODE 写入自动切换。
+
+  sc854x,sense-resistor:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum: [0, 1]
+    description: IBAT 采样电阻档: 0=外部 5mΩ(POR), 1=外部 2mΩ。必须与板级实际一致。
+
+  sc854x,ibus-ucp-deglitch:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum: [0, 1, 2, 3]
+    default: 1
+    description: |
+      IBUS 欠流下降沿去毛刺档(0=10us, 1=5ms, 2=50ms, 3=500ms)。
+      缺省 5ms 挡 PPS 调压瞬态凹陷被误判为拔出。
+
+  sc854x,ss-timeout:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum: [0, 1, 2, 3, 4, 5, 6, 7]
+    description: 软启动超时档(0=禁用 ... 7=81.92s)。不配置保持 POR。
+
+  sc854x,work-mode:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum: [0, 1]
+    default: 0
+    description: 上电缺省变比: 0=2:1 电荷泵, 1=1:1 直通。运行中由算法按需切换。
+
+  sc854x,role:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum: [0, 1, 2]
+    default: 0
+    description: |
+      并联角色: 0=standalone(单泵), 1=master(双泵主), 2=slave(双泵从)。
+      从泵必须同时经 charger-name 显式命名 psy。
+
+  sc8548d,charger-name:
+    $ref: /schemas/types.yaml#/definitions/string
+    description: |
+      注册的 psy 名。主泵/单泵缺省 "fc_main_psy"; 从泵必须显式命名
+      (如 "fc_slave_psy"), 由快充算法 DT 的 hm,fchg-cp2-psy-name 指向。
+
+  sc854x,fsw-set:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum: [0, 1, 2, 3, 4, 5, 6, 7]
+    description: 开关频率档(0=500kHz ... 7=1200kHz)。不配置保持 POR(1200kHz)。
+
+  sc854x,cp-eff-pct:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 80
+    maximum: 100
+    default: 100
+    description: |
+      2:1 折算效率百分数(芯片特性, 联调按实测标定)。经 psy 暴露给
+      快充算法的 ichg->ibus 折算。
+
+  sc854x,force-vac-ok:
+    type: boolean
+    description: 强制 VAC 判窗通过(无源配件直通场景)。绕过安全准入, 仅调试用。
+
+  sc854x,bat-ovp-disable:
+    type: boolean
+    description: 电池侧 OVP 总开关(置位=关闭)。量产 DT 不应出现。
+  sc854x,bat-ocp-disable:
+    type: boolean
+    description: 电池侧 OCP 总开关(置位=关闭)。量产 DT 不应出现。
+  sc854x,ac-ovp-disable:
+    type: boolean
+    description: VAC 侧 OVP 总开关(置位=关闭)。量产 DT 不应出现。
+  sc854x,bus-ovp-disable:
+    type: boolean
+    description: 输入侧 OVP 总开关(置位=关闭)。量产 DT 不应出现。
+  sc854x,bus-ucp-disable:
+    type: boolean
+    description: 输入侧 UCP 总开关(置位=关闭)。量产 DT 不应出现。
+  sc854x,bus-ocp-disable:
+    type: boolean
+    description: 输入侧 OCP 总开关(置位=关闭)。量产 DT 不应出现。
+  sc854x,vout-ovp-disable:
+    type: boolean
+    description: 输出侧 OVP 总开关(置位=关闭)。量产 DT 不应出现。
+
+required:
+  - compatible
+  - reg
+
+additionalProperties: false
+
+examples:
+  - |
+    i2c {
+      #address-cells = <1>;
+      #size-cells = <0>;
+
+      charger@6a {
+        compatible = "sc,sc8548d";
+        reg = <0x6a>;
+        sc854x,irq-gpio = <&tlmm 42 0>;
+        sc854x,bat-ovp-threshold = <4650>;
+        sc854x,bus-ovp-threshold = <12350>;
+        sc854x,bypass-bus-ovp-threshold = <5000>;
+        sc854x,bypass-bus-ocp-threshold = <3300>;
+        sc854x,cp-eff-pct = <97>;
+      };
+    };

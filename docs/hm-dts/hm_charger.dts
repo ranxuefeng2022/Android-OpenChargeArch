@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * hm_charger.dts - hm 充电框架设备节点参考定义
+ *
+ * 纯参考文件, 不参与编译; 板级集成时按本文件的拓扑搬运:
+ *   - 平台设备节点(hm-charger/battery/engine/cms/fchg): 根下直接
+ *     定义即可, 内核 of_platform_default_populate 会为根子的
+ *     compatible 节点创建 platform device;
+ *   - i2c 器件(scv89601p 主充 / sc8548d 电荷泵): 搬到平台实际
+ *     i2cN 控制器节点下(本文件的 i2c 总线是占位拓扑);
+ *   - pio 是 GPIO 占位控制器: 中断脚 phandle 全部换成平台实际
+ *     GPIO 控制器(如 MTK 的 &pio)。
+ *
+ * 本文件只定义节点与 compatible; 各驱动的 DT 配置项(解析见
+ * 各驱动 *_parse_dt)全部在 hm_charger.dtsi 里以 &label 引用方式
+ * 集中配置, 便于对照调参。
+ */
+
+/dts-v1/;
+
+/ {
+	/* ---- hm 框架平台设备(无总线, 解析见各自驱动) ---- */
+
+	/* usb psy 宿主: 在位防抖/BC1.2+QC 检测管线/协议选择/ICL 仲裁
+	 * (hm-charger/hm_charger.c, compatible "hm,charger") */
+	hm_chg: hm-charger {
+		compatible = "hm,charger";
+	};
+
+	/* battery psy 宿主: 电池侧轮询聚合
+	 * (hm-battery/hm_battery.c, compatible "hm,battery") */
+	hm_bat: hm-battery {
+		compatible = "hm,battery";
+	};
+
+	/* 快充引擎四阶段(感知/查询/决策/执行)
+	 * (hm-chg-engine/hm_chg_engine.c, compatible "hm,chg-engine";
+	 * 当前无 DT 配置项) */
+	hm_engine: hm-chg-engine {
+		compatible = "hm,chg-engine";
+	};
+
+	/* 充电策略服务: 阻抗补偿/温度限流查表
+	 * (hm-cms/hm_cms_core.c, compatible "hm,cms") */
+	hm_cms: hm-cms {
+		compatible = "hm,cms";
+	};
+
+	/* 用户态接口层: 产线/调试 sysfs("/sys/class/power_supply/
+	 * hm_factory/"), 经 psy+votable 跨模块读控
+	 * (hm-sysfs/hm_sysfs.c, compatible "hm,sysfs") */
+	hm_sysfs: hm-sysfs {
+		compatible = "hm,sysfs";
+	};
+
+	/* 直充算法(PPS + 2:1 电荷泵): 引擎经 psy "fchg_algo_psy" 每 tick
+	 * 下发步进, 算法自己经 "usb" psy / "fc_main_psy" 下发请求
+	 * (hm-fchg/hm_fchg_algo.c, compatible "hm,fchg-algo") */
+	hm_fchg_algo: hm-fchg-algo {
+		compatible = "hm,fchg-algo";
+	};
+
+	/* typec/PD 平台胶水: tcpc 协议栈接线(hm-fchg/hm_mtk_tcpc.c,
+	 * compatible "hm,mtk-tcpc"; psy "hm_tcpc") */
+	hm_fchg: hm-mtk-tcpc {
+		compatible = "hm,mtk-tcpc";
+	};
+
+	/* ---- 占位总线拓扑(集成时替换为实际平台节点) ---- */
+
+	soc_ref: soc-ref {
+		compatible = "simple-bus";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		/* GPIO 占位控制器: 集成时换平台实际控制器(&pio 等) */
+		pio: pio@0 {
+			compatible = "hm,ref-gpio-placeholder";
+			gpio-controller;
+			#gpio-cells = <2>;
+		};
+
+		/* i2c 占位总线 1: 主充挂载点(集成时搬节点, 不搬总线) */
+		i2c_chg: i2c@a000 {
+			compatible = "hm,ref-i2c-placeholder";
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			/* 主充(scv89601p.c; 新名字 sc89602d, 兼容旧名) */
+			scv89601p: charger@6b {
+				compatible = "sc,sc89602d";
+				reg = <0x6b>;		/* 示例值! 以原理图为准 */
+			};
+		};
+
+		/* i2c 占位总线 2: 电荷泵挂载点 */
+		i2c_cp: i2c@a400 {
+			compatible = "hm,ref-i2c-placeholder";
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			/* 电荷泵(sc854x.c, SC8548D; 并联板用
+			 * sc,sc854x-master / sc,sc854x-slave) */
+			sc8548d: cp@0b {
+				compatible = "sc,sc8548d";
+				reg = <0x0b>;		/* 示例值! 以原理图为准 */
+			};
+		};
+	};
+};
+
+/* 各节点的配置项在 dtsi 中集中初始化(引用上方 label) */
+#include "hm_charger.dtsi"
