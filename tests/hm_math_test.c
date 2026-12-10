@@ -14,6 +14,16 @@
 
 #include "hm_math.h"
 
+/* 测试包装: 保留老签名可读性, 内部调统一接口 */
+static inline int hm_cp_ichg_to_ibus_r2(int ichg, int eff, int max)
+{ return hm_cp_ichg_to_ibus(ichg, eff, 2, max); }
+static inline int hm_cp_ichg_to_ibus_r1(int ichg, int max)
+{ return hm_cp_ichg_to_ibus(ichg, 100, 1, max); }
+static inline int hm_cp_calc_vbus_r2(int vc, int i, int rb, int rc, int lo, int hi)
+{ return hm_cp_calc_vbus(vc, i, rb, rc, 2, lo, hi); }
+static inline int hm_cp_calc_vbus_r1(int vc, int i, int rb, int rc, int lo, int hi)
+{ return hm_cp_calc_vbus(vc, i, rb, rc, 1, lo, hi); }
+
 static int fails, runs;
 
 #define CHECK_EQ(expr, want) do {					\
@@ -84,16 +94,16 @@ static void test_nl_step(void)
 static void test_ichg_to_ibus(void)
 {
 	/* 理想效率: Iin = Iout/2, 向上取整 */
-	CHECK_EQ(hm_cp_ichg_to_ibus_ma(6000, 100, 3000), 3000);
-	CHECK_EQ(hm_cp_ichg_to_ibus_ma(500, 100, 3000), 250);
-	CHECK_EQ(hm_cp_ichg_to_ibus_ma(501, 100, 3000), 251); /* 250.5 进位 */
+	CHECK_EQ(hm_cp_ichg_to_ibus_r2(6000, 100, 3000), 3000);
+	CHECK_EQ(hm_cp_ichg_to_ibus_r2(500, 100, 3000), 250);
+	CHECK_EQ(hm_cp_ichg_to_ibus_r2(501, 100, 3000), 251); /* 250.5 进位 */
 	/* 非理想效率: 6000mA @90% → ceil(600000/180) = 3334 */
-	CHECK_EQ(hm_cp_ichg_to_ibus_ma(6000, 90, 5700), 3334);
+	CHECK_EQ(hm_cp_ichg_to_ibus_r2(6000, 90, 5700), 3334);
 	/* 请求上限封顶: 6000mA @80% → ceil(600000/160) = 3750 > 3000 */
-	CHECK_EQ(hm_cp_ichg_to_ibus_ma(6000, 80, 3000), 3000);
+	CHECK_EQ(hm_cp_ichg_to_ibus_r2(6000, 80, 3000), 3000);
 	/* 非法效率按 100 兜底 */
-	CHECK_EQ(hm_cp_ichg_to_ibus_ma(6000, 0, 3000), 3000);
-	CHECK_EQ(hm_cp_ichg_to_ibus_ma(6000, -1, 3000), 3000);
+	CHECK_EQ(hm_cp_ichg_to_ibus_r2(6000, 0, 3000), 3000);
+	CHECK_EQ(hm_cp_ichg_to_ibus_r2(6000, -1, 3000), 3000);
 }
 
 /* ---- hm_cp_calc_vbus_mv: 2:1 泵前馈 ---- */
@@ -102,19 +112,19 @@ static void test_calc_vbus(void)
 	/* 基准: vcell=4400, ichg=6000, R=50mΩ, 无线缆阻抗
 	 *   ibus = ceil(6000/2) = 3000
 	 *   vbus = 8800 + 2*6000*50/1000(=600) + 0 + 50 = 9450 */
-	CHECK_EQ(hm_cp_calc_vbus_mv(4400, 6000, 50, 0, 7000, 11000), 9450);
+	CHECK_EQ(hm_cp_calc_vbus_r2(4400, 6000, 50, 0, 7000, 11000), 9450);
 	/* 线缆阻抗入项: +3000*100/1000 = 300 → 9750 */
-	CHECK_EQ(hm_cp_calc_vbus_mv(4400, 6000, 50, 100, 7000, 11000), 9750);
+	CHECK_EQ(hm_cp_calc_vbus_r2(4400, 6000, 50, 100, 7000, 11000), 9750);
 	/* 上限钳位: 2*5000+600+3000*300/1000(=900)+50 = 11050 → 11000 */
-	CHECK_EQ(hm_cp_calc_vbus_mv(5000, 6000, 50, 300, 7000, 11000), 11000);
+	CHECK_EQ(hm_cp_calc_vbus_r2(5000, 6000, 50, 300, 7000, 11000), 11000);
 	/* 下限钳位: 2*3400+0+0+50 = 6850 → 7000 */
-	CHECK_EQ(hm_cp_calc_vbus_mv(3400, 0, 50, 0, 7000, 11000), 7000);
+	CHECK_EQ(hm_cp_calc_vbus_r2(3400, 0, 50, 0, 7000, 11000), 7000);
 	/* 零电流只剩裕量: 2*3500+50 = 7050 */
-	CHECK_EQ(hm_cp_calc_vbus_mv(3500, 0, 50, 0, 7000, 11000), 7050);
+	CHECK_EQ(hm_cp_calc_vbus_r2(3500, 0, 50, 0, 7000, 11000), 7050);
 	/* 取整方向: ichg=6001 → ibus=ceil(6001/2)=3001,
 	 * 2*6001*50/1000 = 600.1 截断为 600(C 截断除法, 与原实现一致):
 	 * 8800 + 600 + 3001*100/1000(=300 截断) + 50 = 9750 */
-	CHECK_EQ(hm_cp_calc_vbus_mv(4400, 6001, 50, 100, 7000, 11000), 9750);
+	CHECK_EQ(hm_cp_calc_vbus_r2(4400, 6001, 50, 100, 7000, 11000), 9750);
 }
 
 /* ---- hm_round_up_div ---- */
@@ -130,10 +140,10 @@ static void test_round_up_div(void)
 static void test_ichg_to_ibus_1t1(void)
 {
 	/* 直通无变比: Iin = Iout, 只按上限封顶 */
-	CHECK_EQ(hm_cp_ichg_to_ibus_1t1_ma(2000, 3000), 2000);
-	CHECK_EQ(hm_cp_ichg_to_ibus_1t1_ma(3000, 3000), 3000);
-	CHECK_EQ(hm_cp_ichg_to_ibus_1t1_ma(6000, 3000), 3000);	/* 封顶 */
-	CHECK_EQ(hm_cp_ichg_to_ibus_1t1_ma(300, 3000), 300);
+	CHECK_EQ(hm_cp_ichg_to_ibus_r1(2000, 3000), 2000);
+	CHECK_EQ(hm_cp_ichg_to_ibus_r1(3000, 3000), 3000);
+	CHECK_EQ(hm_cp_ichg_to_ibus_r1(6000, 3000), 3000);	/* 封顶 */
+	CHECK_EQ(hm_cp_ichg_to_ibus_r1(300, 3000), 300);
 }
 
 /* ---- hm_cp_calc_vbus_1t1_mv: 1:1 直通前馈 ---- */
@@ -142,22 +152,22 @@ static void test_calc_vbus_1t1(void)
 	/* 基准: vcell=4400, ichg=1500, R_batt=50mΩ, R_cable=100mΩ
 	 *   vbus = 4400 + 1500*150/1000(=225) + 50 = 4675
 	 * 对照 2:1 同参数只有 8800+150+75+50=9075——线缆压降按全流 */
-	CHECK_EQ(hm_cp_calc_vbus_1t1_mv(4400, 1500, 50, 100, 3400, 4900),
+	CHECK_EQ(hm_cp_calc_vbus_r1(4400, 1500, 50, 100, 3400, 4900),
 			4675);
 	/* 零电流只剩裕量: 4400 + 50 */
-	CHECK_EQ(hm_cp_calc_vbus_1t1_mv(4400, 0, 50, 100, 3400, 4900), 4450);
+	CHECK_EQ(hm_cp_calc_vbus_r1(4400, 0, 50, 100, 3400, 4900), 4450);
 	/* 上限钳位: 4400 + 3000*150/1000(=450) + 50 = 4900 恰在界 */
-	CHECK_EQ(hm_cp_calc_vbus_1t1_mv(4400, 3000, 50, 100, 3400, 4900),
+	CHECK_EQ(hm_cp_calc_vbus_r1(4400, 3000, 50, 100, 3400, 4900),
 			4900);
 	/* 越上限: ichg=3300 → 4400+495+50=4945 → 钳 4900 */
-	CHECK_EQ(hm_cp_calc_vbus_1t1_mv(4400, 3300, 50, 100, 3400, 4900),
+	CHECK_EQ(hm_cp_calc_vbus_r1(4400, 3300, 50, 100, 3400, 4900),
 			4900);
 	/* 下限钳位(深放电低温场景): 3500+0+50=3550 > 3400 不触发;
 	 * 3350+50=3400 恰在界; 再低钳到 3400 */
-	CHECK_EQ(hm_cp_calc_vbus_1t1_mv(3350, 0, 50, 100, 3400, 4900), 3400);
-	CHECK_EQ(hm_cp_calc_vbus_1t1_mv(3200, 0, 50, 100, 3400, 4900), 3400);
+	CHECK_EQ(hm_cp_calc_vbus_r1(3350, 0, 50, 100, 3400, 4900), 3400);
+	CHECK_EQ(hm_cp_calc_vbus_r1(3200, 0, 50, 100, 3400, 4900), 3400);
 	/* 取整方向: ichg=2001 → 2001*150/1000=300.15 截断 300(C 截断) */
-	CHECK_EQ(hm_cp_calc_vbus_1t1_mv(4400, 2001, 50, 100, 3400, 4900),
+	CHECK_EQ(hm_cp_calc_vbus_r1(4400, 2001, 50, 100, 3400, 4900),
 			4750);
 }
 

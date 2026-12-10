@@ -22,6 +22,10 @@
 #include "hm_chg_ctx.h"
 #include "hm_cp.h"
 
+/* hm_math.h(纯函数库)提供 hm_clamp/hm_round_* 等内联, 宿主两端
+ * 可编译; 在此 include 使 fchg_clamp 等包装能委托 */
+#include "hm_math.h"
+
 /* 宿主侧补内核缩写类型(types.h 的 u32 一类; 契约域头只带 stdint,
  * 本域用到哪个补哪个, 勿全家桶) */
 #ifndef __KERNEL__
@@ -124,6 +128,24 @@ struct fchg_proto_caps {
 extern const struct fchg_proto_caps fchg_proto_caps_tbl[FCHG_PROTO_NR];
 extern const char * const fchg_proto_name[FCHG_PROTO_NR];
 
+
+/* 快充源 PDO(单条调压档): 列表元素与选档结果共用同一类型——
+ * 选档 = 列表元素的整体拷贝。请求窗/电流上限的前置钳位输入:
+ * 出界请求在协议层被拒的反应式收敛(apply_fail 预算)换为发出前
+ * 钳死。max_ma<=0 或 min>=max 视为不可用 */
+#define FCHG_SRC_PDO_MAX	4	/* PPS 常见 1~2 条 APDO + 余量 */
+
+struct fchg_src_pdo {
+	int	min_mv;		/* 调压下限(低于被拒) */
+	int	max_mv;		/* 调压上限(高于被拒) */
+	int	max_ma;		/* 电流能力(APDO 上限) */
+};
+
+struct fchg_src_caps {
+	int	nr;			/* 有效条数, <=0 = 未知 */
+	struct fchg_src_pdo	pdo[FCHG_SRC_PDO_MAX];
+};
+
 struct hm_fchg_io {
 	void *	priv;
 	/* 单调毫秒时钟: 目标侧 jiffies_to_miffies(jiffies);
@@ -137,7 +159,12 @@ struct hm_fchg_io {
 	int (*vote_suspend)(void *priv, bool en);
 	/* ichg votable 生效值(mA), <=0 = 无有效限流 */
 	int (*effective_ichg)(void *priv);
+	/* 快充源(适配器)PDO 列表: 全部可用调压档(PPS APDO/UFCS 组)。
+	 * 失败/空表 = 未知, 核退回 DT 静态窗(兼容未实现按需上报的
+	 * 协议适配器) */
+	int (*src_pdo_get)(void *priv, struct fchg_src_caps *out);
 };
+
 
 /* ---- 配置(DT, 纯数据) ----
  * 全部是策略/闭环模型参数, 无一字落泵寄存器: 泵硬件标定(保护
@@ -212,6 +239,8 @@ struct hm_fchg_algo {
 	int			proto_req;	/* 引擎选定的协议(每拍随载荷更新);
 					 * 会话中变更 = 切换协议指令, 触发有序退场 */
 	struct fchg_proto_caps	caps;		/* 本会话协议能力(precheck 从表载入) */
+	struct fchg_src_pdo	src;		/* 本会话源能力(precheck 从适配器
+						 * 读, 全 0 = 未知退 DT 窗) */
 	bool			done_latch;	/* 本轮已正常截止 */
 	int			fail_count;	/* 连续失败次数(开泵成功即清);
 					 * >= FCHG_FAIL_MAX 即锁定(派生, 不另设字段) */
@@ -315,11 +344,11 @@ static inline int fchg_io_ichg(struct hm_fchg_algo *a)
 }
 
 /* ---- 宿主安全内联(不与内核宏撞名, 见 hm_math.h 头注) ---- */
-static inline int fchg_min(int a, int b) { return a < b ? a : b; }
-static inline int fchg_max(int a, int b) { return a > b ? a : b; }
+static inline int fchg_min(int a, int b) { return hm_min(a, b); }
+static inline int fchg_max(int a, int b) { return hm_max(a, b); }
 static inline int fchg_clamp(int v, int lo, int hi)
 {
-	return fchg_max(lo, fchg_min(hi, v));
+	return hm_clamp(v, lo, hi);
 }
 
 /* 有符号差值比较: 32 位轴上回绕安全(内核 time_before 同一技巧),

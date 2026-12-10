@@ -278,18 +278,86 @@ static int fchg_ratio(const struct hm_fchg_algo *a)
 }
 
 /* 请求电压窗: 2:1 用 DT 快充窗(7~11V), 1:1 用电芯水平窗(约 3.4~4.9V)。
- * apply_req/apply_vbus/cc_step 四处钳位必须全走这对 helper——漏任何
- * 一处, 1:1 的 ~4.5V 请求会被 2:1 的 7000mV 下限默默顶回 7V */
+ * 泵窗 ∩ 源能力窗: 源未知(src.min>=src.max)时不收窄(退 DT 静态
+ * 窗)。apply_req/apply_vbus/cc_step/start_adjust 四处钳位必须全走
+ * 这对 helper——漏任何一处, 1:1 的 ~4.5V 请求会被 2:1 的 7000mV
+ * 下限默默顶回 7V */
 static int fchg_vbus_lo(const struct hm_fchg_algo *a)
 {
-	return a->session_bypass ? a->cfg.bypass_vbus_min_mv :
+	int lo = a->session_bypass ? a->cfg.bypass_vbus_min_mv :
 			a->cfg.vbus_min_mv;
+
+	if (a->src.max_mv > a->src.min_mv && a->src.min_mv > lo)
+		lo = a->src.min_mv;
+	return lo;
 }
 
 static int fchg_vbus_hi(const struct hm_fchg_algo *a)
 {
-	return a->session_bypass ? a->cfg.bypass_vbus_max_mv :
+	int hi = a->session_bypass ? a->cfg.bypass_vbus_max_mv :
 			a->cfg.vbus_max_mv;
+
+	if (a->src.max_mv > a->src.min_mv && a->src.max_mv < hi)
+		hi = a->src.max_mv;
+	return hi;
+}
+
+/* ---- 源 PDO 选档: 可用功率最大化 ----
+ * 对每条与所需电压窗([lo, hi] = 模式感知的 DT 预设窗)有交集的
+ * PDO, 计算"可用顶电压 × PDO 电流"= 该档能给的最大功率, 选
+ * 功率最大的一条进 a->src。CC 段电池要的是功率, 不是电压覆盖
+ * 面积——窄幅高压/大流的档(如 6.9~9V/6A=54W)比宽幅低流的档
+ * (如 3.3~11V/3A=33W)更值得选, 即使后者覆盖了更多电压范围。
+ * 可用顶电压 = min(窗上界, PDO 上界): PDO 上界超出窗的部分
+ * 用不到(请求被 DT 窗钳住), 窗上界超出 PDO 的部分该档给不了。
+ * 硬门槛: 交集必须 > 0(进不了窗的档不参与); 交集为正但顶不到
+ * 窗上界的档仍参与(功率按 PDO 实际能给的计算——电池没到窗顶
+ * 之前该档照样在干活, 够不着的那段由 fv sanity 把关)。全表无
+ * 交集/读失败 = 未知(a->src 全 0, 退 DT 静态窗)。模式翻转时
+ * 所需窗变化, 调用方负责重选 */
+static void fchg_src_select(struct hm_fchg_algo *a)
+{
+	struct fchg_src_caps list = { };
+	int dt_lo, dt_hi, i, best_pwr = 0;
+
+	/* 先清旧档再取窗: fchg_vbus_lo/hi 会用 a->src 收窄,
+	 * 重选时旧档不该约束新窗; 清后取到的即纯 DT 预设窗
+	 * (模式感知: bypass 用 bypass_vbus_*, 2:1 用 vbus_*) */
+	a->src = (struct fchg_src_pdo){ };
+	dt_lo = fchg_vbus_lo(a);
+	dt_hi = fchg_vbus_hi(a);
+
+	if (!a->io->src_pdo_get ||
+			a->io->src_pdo_get(a->io->priv, &list) || list.nr <= 0)
+		return;
+
+	for (i = 0; i < list.nr && i < FCHG_SRC_PDO_MAX; i++) {
+		const struct fchg_src_pdo *p = &list.pdo[i];
+		int ov, pwr;
+
+		if (p->max_ma <= 0 || p->min_mv >= p->max_mv)
+			continue;
+
+		/* 交集硬门槛: PDO 与 DT 窗无重叠则不参与——
+		 * 没有这道门, 纯高压档(min > bypass_max)会被
+		 * 选中, fchg_vbus_lo/hi 随之窗反转(lo > hi),
+		 * bypass 模式下请求超出安全范围 */
+		ov = fchg_min(dt_hi, p->max_mv) -
+				fchg_max(dt_lo, p->min_mv);
+		if (ov <= 0)
+			continue;
+
+		/* 可用功率 = 可用顶电压 × 可用电流(mV×mA = µW)。
+		 * 可用顶 = min(DT 窗顶[模式感知], PDO 顶);
+		 * 可用流 = min(PDO 流, DT ibus_max)——DT 钳住时
+		 * PDO 的大流用不上, 不带的话误选"大流低压"档 */
+		pwr = fchg_min(dt_hi, p->max_mv) *
+			fchg_min(p->max_ma, a->cfg.ibus_max_ma);
+		if (pwr > best_pwr) {
+			best_pwr = pwr;
+			a->src = *p;	/* 选档 = 列表元素整体拷贝 */
+		}
+	}
 }
 
 /* ---- 启动段 VBUS 上界(mV, 输入侧): 输出侧保护折算出的请求天花板 ----
@@ -300,10 +368,12 @@ static int fchg_vbus_hi(const struct hm_fchg_algo *a)
  * 防把输出顶进 OVP。返回 0 = 阈值未知(或低于余量), 不设上界 */
 static int fchg_start_vbus_max_mv(const struct hm_fchg_algo *a)
 {
-	if (a->master_vbat_ovp_mv <= FCHG_START_OVP_MARGIN_MV)
-		return 0;
-	return fchg_ratio(a) * (a->master_vbat_ovp_mv -
-			FCHG_START_OVP_MARGIN_MV);
+	if (a->master_vbat_ovp_mv > FCHG_START_OVP_MARGIN_MV)
+		return fchg_ratio(a) * (a->master_vbat_ovp_mv -
+				FCHG_START_OVP_MARGIN_MV);
+	/* OVP 未知: 回退通用窗顶(DT ∩ 已选 PDO), 保证调用侧
+	 * 永远拿到有效上界, 不需要每次判 >0 */
+	return fchg_vbus_hi(a);
 }
 
 /* ---- 启动段 VBUS 下界(mV, 输入侧): 硬件使能窗 rising 沿的手册口径 ----
@@ -372,11 +442,14 @@ static int hm_fchg_pick_ichg(struct hm_fchg_algo *a)
  * 效率折半——两个纯函数都在 hm_math.h, 各自单测覆盖 */
 static int hm_fchg_ichg_to_ibus(struct hm_fchg_algo *a, int ichg_ma)
 {
-	if (a->session_bypass)
-		return hm_cp_ichg_to_ibus_1t1_ma(ichg_ma,
-				a->cfg.ibus_max_ma);
-	return hm_cp_ichg_to_ibus_ma(ichg_ma, a->master_eff_pct,
-			a->cfg.ibus_max_ma);
+	int ibus_max = a->cfg.ibus_max_ma;
+
+	/* 源电流能力封顶(APDO 上限): 目标不可超过源能给的 */
+	if (a->src.max_ma > 0 && a->src.max_ma < ibus_max)
+		ibus_max = a->src.max_ma;
+
+	return hm_cp_ichg_to_ibus(ichg_ma, a->master_eff_pct,
+			fchg_ratio(a), ibus_max);
 }
 
 /* 回路总阻抗: 唯一口径在 hm-battery(引擎每拍采进 ctx);
@@ -394,19 +467,19 @@ static int hm_fchg_batt_r_mohm(const struct hm_fchg_algo *a)
  * (线缆按全电流), 2:1 为 Vbus = 2×(Vcell+Ichg×R_batt)+Iin×R_cable+裕量。
  * 注意传电芯电压 hm_ctx_vbat_cell(): 函数内部自己补电池侧 IR 压降,
  * 传端子实测会把 IR 压降重复计算一次。
- * 电流项取 a->ichg_req_ma(不设参数): 全部调用点要的都是"当前
- * 请求电流"的前馈, 收进来即锁死电压请求与电流请求同源 */
-static int hm_fchg_calc_vbus(struct hm_fchg_algo *a, int vbat_cell_mv)
+ * 电压项与电流项同理从 a 自取: 全部调用点要的都是"当前状态
+ * 的前馈"——CV 态用 min(cell, fv) 守压(端子虚高不推), 其余
+ * 用 cell 全值 */
+static int hm_fchg_calc_vbus(struct hm_fchg_algo *a)
 {
-	int ichg_ma = a->ichg_req_ma;
+	int vcell = hm_ctx_vbat_cell(a->ctx);
 
-	if (a->session_bypass)
-		return hm_cp_calc_vbus_1t1_mv(vbat_cell_mv, ichg_ma,
-				hm_fchg_batt_r_mohm(a), a->cfg.cable_mohm,
-				fchg_vbus_lo(a), fchg_vbus_hi(a));
-	return hm_cp_calc_vbus_mv(vbat_cell_mv, ichg_ma,
+	if (a->state == HM_FCHG_ST_CV)
+		vcell = fchg_min(vcell, a->ctx->cms.fv_mv);
+
+	return hm_cp_calc_vbus(vcell, a->ichg_req_ma,
 			hm_fchg_batt_r_mohm(a), a->cfg.cable_mohm,
-			a->cfg.vbus_min_mv, a->cfg.vbus_max_mv);
+			fchg_ratio(a), fchg_vbus_lo(a), fchg_vbus_hi(a));
 }
 
 /* ---- 预检: 依赖/输入条件齐备才起步 ---- */
@@ -450,6 +523,11 @@ static bool hm_fchg_precheck(struct hm_fchg_algo *a)
 			ichg < a->cfg.bypass_enter_ma;
 	if (a->session_bypass)
 		ichg = fchg_min(ichg, a->cfg.bypass_ichg_max_ma);
+
+	/* 源 PDO 选档(会话期, 模式已定): 预设窗 ∩ 最优覆盖——电芯
+	 * 方案经 vbus_req 的堆叠口径参与(见下方首笔计算), 单电芯
+	 * 7~11V 窗落 11V 档, 2S 预设 14~18V 窗落 20V 档 */
+	fchg_src_select(a);
 
 	/* 板级泵数(io 读, DT 决定): 读失败/异常一律按 1——保守方向,
 	 * 从泵管理整体不参与, 行为与单泵板完全一致 */
@@ -498,27 +576,35 @@ static bool hm_fchg_precheck(struct hm_fchg_algo *a)
 	a->ibus_req_ma = fchg_min(hm_fchg_ichg_to_ibus(a, ichg),
 			FCHG_ENTER_IBUS_MA);
 	/* 必须传电芯电压: 函数内部自己补电池侧 IR 压降 */
-	a->vbus_req_mv = hm_fchg_calc_vbus(a, hm_ctx_vbat_cell(ctx));
-	/* 开泵下界(硬件使能窗口径, 见 fchg_start_vbus_min_mv):
-	 * 首笔请求不低于它, 免得 PUMP_EN 里逐档空走。低限流时前馈
-	 * 的 I×R 项很薄(500mA 时合计 ~125mV), 补足到下界 */
-	a->vbus_req_mv = fchg_max(a->vbus_req_mv,
-			fchg_start_vbus_min_mv(a));
-	/* 开泵窗口上限(与上面的下限地板对称): 前馈含 ichg×R 项,
-	 * 高 vcell + 大限流入场会算出越过保护折算上界的请求——
-	 * 起点不钳掉的话, 超窗部分得靠 PUMP_EN 的窗口检查逐档
-	 * -100mV 走下来, 白烧开泵重试预算。OVP 未知(0)不设上限,
-	 * 与窗口判定的缺省一致 */
-	v = fchg_start_vbus_max_mv(a);
-	if (v > 0)
-		a->vbus_req_mv = fchg_min(a->vbus_req_mv, v);
+	a->vbus_req_mv = hm_fchg_calc_vbus(a);
+	/* 开泵窗口钳位: 前馈值钳进 [使能窗下界, OVP 折算上界]。
+	 * 下界 = 硬件使能窗 rising 沿(低于它 PUMP_EN 逐档空走);
+	 * 上界 = OVP 折算(高于它靠 PUMP_EN 逐档走下来白烧重试);
+	 * OVP 未知时退化为只抬不压(值已被前馈的通用钳位兜住) */
+	a->vbus_req_mv = fchg_clamp(a->vbus_req_mv,
+			fchg_start_vbus_min_mv(a),
+			fchg_start_vbus_max_mv(a));
+
+	/* fv 可达性: ratio × fv > 窗顶 = 充到满之前前馈必然被钳死
+	 * (方案错配: 2S 板配单电芯窗的泵 / 泵/源预设过窄)。没有这
+	 * 道门, 会话能正常起步并充到接近 fv, 然后电流归零 → 泵停振
+	 * → abort → 回主充——用户看到"快充到 80% 停了", 排查数小时
+	 * 才发现是错配; 有它, 插上直接不走快充, 一行日志说清原因 */
+	if (fchg_ratio(a) * ctx->cms.fv_mv > fchg_vbus_hi(a)) {
+		hm_info("scheme unreachable: fv-need %dmV > window top %dmV, leave to main charger\n",
+				fchg_ratio(a) * ctx->cms.fv_mv,
+				fchg_vbus_hi(a));
+		return false;
+	}
+
 	/* 状态私有变量的清零归 D2 的 entry/exit(IDLE->SUSPEND 迁移时
 	 * 收尾/兜底各执行一次): 首笔必发由"sent 已在 IDLE 收尾清零 +
 	 * 新值 != 0"共同保证。precheck 保持纯"条件检查+首笔计算" */
 
-	hm_info("precheck ok: proto=%s mode=%s ichg=%dmA ibus=%dmA vbus=%dmV fv=%dmV iterm=%dmA tbat=%d tboard=%d\n",
+	hm_info("precheck ok: proto=%s mode=%s cells=%d ichg=%dmA ibus=%dmA vbus=%dmV fv=%dmV iterm=%dmA tbat=%d tboard=%d\n",
 			fchg_proto_name[a->proto],
 			a->session_bypass ? "1:1" : "2:1",
+			ctx->bat.series_cells,
 			a->ichg_req_ma, a->ibus_req_ma, a->vbus_req_mv,
 			ctx->cms.fv_mv, ctx->cms.iterm_ma, ctx->bat.tbat, ctx->usb.tboard);
 	return true;
@@ -527,80 +613,62 @@ static bool hm_fchg_precheck(struct hm_fchg_algo *a)
 /* ---- PPS 请求对: 成对写齐(胶水两半齐了才发一条请求) ----
  * force=false: 值不变跳过(省协议消息, 供 FAST_REQ 重试场景);
  * force=true: 强制重发(喂狗/值已确认要变, 供 apply_vbus 调用) */
-static int hm_fchg_apply_req(struct hm_fchg_algo *a, int vbus_mv,
-		int ibus_ma, bool force)
+/* ---- 下发请求对: 钳位 → 落格 → 回抬 → 去抖/喂狗 → 写 ----
+ * 变换链必须完整且只在这一处(clamp → round_down → floor):
+ * sent 缓存的是本函数实际发出的值, 去抖比较用同口径的本地值。
+ * 落格后回抬: 非格对齐的下限(如 PDO min=7050)落格后掉到下限
+ * 以下, 不抬回去适配器会拒收。
+ * 去抖: 值未变且未到期时跳过(省 PD 消息); PPS 喂狗: 距上次
+ * 成功 >5s 必须重发(PD 规范 10s 折半), 稳态没有喂狗会 Hard Reset。
+ * 新会话(fast_req 入口): last_req_jf 很旧 → stale=true → 必发。
+ * 写失败计数(apply_fail_hits): 适配器僵死直通道, 连续超限 abort */
+static int hm_fchg_apply(struct hm_fchg_algo *a)
 {
+	unsigned long now = fchg_io_now(a);
+	int vbus_mv, ibus_ma = a->ibus_req_ma;
+	bool stale;
 	int rc;
 
-	/* 协议粒度落格(核心侧): 向下取整是安全方向。必须在核心做
-	 * ——适配器静默取整会让去抖缓存与总线实际值失配;
-	 * 落格后不得低于窗口下限 */
+	/* 电压源按状态: CC/起步路径用 a->vbus_req_mv(积分器,
+	 * 调用方已写好), CV 用前馈现算(无记忆, 不污染积分器) */
+	vbus_mv = (a->state == HM_FCHG_ST_CV) ?
+			hm_fchg_calc_vbus(a) : a->vbus_req_mv;
+
+	/* 变换链(与去抖缓存同口径) */
+	vbus_mv = fchg_clamp(vbus_mv, fchg_vbus_lo(a), fchg_vbus_hi(a));
 	vbus_mv = hm_round_down_step(vbus_mv, a->caps.vbus_step_mv);
 	ibus_ma = hm_round_down_step(ibus_ma, a->caps.ibus_step_ma);
 	vbus_mv = fchg_max(vbus_mv, fchg_vbus_lo(a));
 
-	if (!force && vbus_mv == a->vbus_sent_mv && ibus_ma == a->ibus_sent_ma)
+	/* 喂狗按协议能力: 0 = 无周期重发要求, >0 = 超时必重发 */
+	stale = a->caps.keepalive_ms && fchg_time_after(now,
+			a->last_req_jf + a->caps.keepalive_ms);
+
+	/* 去抖: 值未变且未到期 → 跳过 */
+	if (!stale && vbus_mv == a->vbus_sent_mv &&
+			ibus_ma == a->ibus_sent_ma)
 		return 0;
 
 	rc = fchg_io_wr(a, FCHG_IO_USB_VBUS_REQ_MV, vbus_mv);
 	if (rc) {
-		/* CC/CV 里适配器僵死(降容/重协商后拒发)的直通道计数:
-		 * 连续超限即 abort, 不等泵停振的物理后果绕路 */
 		a->apply_fail_hits++;
+		hm_warn("apply vbus %dmV fail: %d\n", vbus_mv, rc);
 		return rc;
 	}
 	rc = fchg_io_wr(a, FCHG_IO_USB_IBUS_REQ_MA, ibus_ma);
 	if (rc) {
 		a->apply_fail_hits++;
+		hm_warn("apply ibus %dmA fail: %d\n", ibus_ma, rc);
 		return rc;
 	}
 
 	a->apply_fail_hits = 0;
 	a->vbus_sent_mv = vbus_mv;
 	a->ibus_sent_ma = ibus_ma;
-	hm_dbg("request %dmV %dmA\n", vbus_mv, ibus_ma);
-	return 0;
-}
-
-/* ---- 下发 VBUS: 去抖 + PPS 喂狗 ----
- * 值未变时跳过重复下发(省 PD 消息), 但距上次成功发送 >5s 必须重发
- * ——PD 规范要求 PPS 下 sink ≥10s 内刷新, 否则源 Hard Reset 回 5V,
- * 稳态(前馈值不变/CV 长尾)没有喂狗必然饿死 */
-static void hm_fchg_apply_vbus(struct hm_fchg_algo *a, int vbus_mv,
-		int ibus_ma)
-{
-	int rc;
-	bool stale;
-	unsigned long now = fchg_io_now(a);
-
-	vbus_mv = fchg_clamp(vbus_mv, fchg_vbus_lo(a), fchg_vbus_hi(a));
-
-	/* 落格必须先于去抖比较: sent 缓存的是落格后的值, 拿原始值
-	 * 比较会每拍误判"值变了"而 force 重写(与 sent 恰差不满一格
-	 * 的稳态最明显)。与 apply_req 内的落格幂等, 双保险 */
-	vbus_mv = hm_round_down_step(vbus_mv, a->caps.vbus_step_mv);
-	ibus_ma = hm_round_down_step(ibus_ma, a->caps.ibus_step_ma);
-	vbus_mv = fchg_max(vbus_mv, fchg_vbus_lo(a));
-
-	/* 喂狗按协议能力: 0 = 无周期重发要求, >0 = 超时必重发
-	 * (PPS 的 10s 规范折半到 5s) */
-	stale = a->caps.keepalive_ms && fchg_time_after(now,
-			a->last_req_jf + a->caps.keepalive_ms);
-
-	if (!stale && vbus_mv == a->vbus_sent_mv &&
-			ibus_ma == a->ibus_sent_ma)
-		return;
-
-	rc = hm_fchg_apply_req(a, vbus_mv, ibus_ma, true);
-	if (rc) {
-		hm_warn("apply vbus %dmV/%dmA fail: %d\n",
-				vbus_mv, ibus_ma, rc);
-		return;
-	}
 	a->last_req_jf = now;
 	if (stale)
-		hm_dbg("pps keepalive refresh %dmV/%dmA\n",
-				vbus_mv, ibus_ma);
+		hm_dbg("keepalive refresh %dmV/%dmA\n", vbus_mv, ibus_ma);
+	return 0;
 }
 
 /* ---- 泵变比配置(开泵前, 每次使能尝试都重放) ----
@@ -648,7 +716,7 @@ static void hm_fchg_start_adjust(struct hm_fchg_algo *a, bool down)
 	else
 		a->vbus_req_mv = fchg_min(a->vbus_req_mv + FCHG_START_STEP_MV,
 				fchg_vbus_hi(a));
-	hm_fchg_apply_vbus(a, a->vbus_req_mv, a->ibus_req_ma);
+	hm_fchg_apply(a);
 }
 
 /* ---- 开泵电压窗口判定(纯谓词: 只读, 不动请求值) ----
@@ -668,7 +736,7 @@ static void hm_fchg_start_adjust(struct hm_fchg_algo *a, bool down)
 static int hm_fchg_start_window(struct hm_fchg_algo *a, int *vbus_mv)
 {
 	int vmin = fchg_start_vbus_min_mv(a);
-	int vmax = 0;
+	int vmax = fchg_start_vbus_max_mv(a);
 	int vbus = 0;
 
 	if (fchg_io_rd(a, FCHG_IO_CP_VBUS_MV, &vbus) ||
@@ -677,11 +745,9 @@ static int hm_fchg_start_window(struct hm_fchg_algo *a, int *vbus_mv)
 	if (vbus_mv)
 		*vbus_mv = vbus;
 
-	vmax = fchg_start_vbus_max_mv(a);
-
 	if (vbus > 0 && vbus < vmin)
 		return -1;
-	if (vmax > 0 && vbus > vmax)
+	if (vbus > vmax)
 		return 1;
 	return 0;
 }
@@ -1097,7 +1163,7 @@ static void hm_fchg_cc_step(struct hm_fchg_algo *a,
 
 	/* 末尾派发本拍请求对(含去抖/喂狗, 见 apply_vbus): 至此构成
 	 * 完整的"CC 一拍"——目标折算 -> 积分步进 -> 派发 */
-	hm_fchg_apply_vbus(a, a->vbus_req_mv, a->ibus_req_ma);
+	hm_fchg_apply(a);
 }
 
 /* ---- 模式切换执行: 停泵 -> 重绑模式 -> 交 PUMP_EN 重新开泵 ----
@@ -1140,9 +1206,10 @@ static enum hm_fchg_state fchg_mode_flip(struct hm_fchg_algo *a,
 	 * 折算在 session_bypass 置位后自动按新模式 */
 	a->ibus_req_ma = fchg_min(hm_fchg_ichg_to_ibus(a, a->ichg_req_ma),
 			FCHG_ENTER_IBUS_MA);
-	a->vbus_req_mv = hm_fchg_calc_vbus(a, hm_ctx_vbat_cell(a->ctx));
+	fchg_src_select(a);
+	a->vbus_req_mv = hm_fchg_calc_vbus(a);
 
-	hm_fchg_apply_vbus(a, a->vbus_req_mv, a->ibus_req_ma);
+	hm_fchg_apply(a);
 	hm_info("mode flip %s: ichg=%dmA\n",
 			to_bypass ? "2:1 -> 1:1" : "1:1 -> 2:1", ichg_ma);
 
@@ -1218,7 +1285,6 @@ static enum hm_fchg_state hm_fchg_run_cv(struct hm_fchg_algo *a,
 	const struct hm_chg_ctx *ctx = a->ctx;
 	enum hm_fchg_state flip;
 	int flush = fchg_max(ctx->cms.iterm_ma, 1);	/* CV 降流地板 */
-	int vbus;
 	int ichg;
 
 	/* 限流收紧立即跟随(只降不升: CV 上限是 taper 截止值, 温度
@@ -1266,7 +1332,7 @@ static enum hm_fchg_state hm_fchg_run_cv(struct hm_fchg_algo *a,
 	}
 
 	/* 请求电压守住 fv: 以 min(vbat_cell, fv) 为基准, 叠加按请求电流
-	 * 估算的 IR 压降, 钳位在 cfg 电压窗(hm_cp_calc_vbus_mv 内)。
+	 * 估算的 IR 压降, 钳位在 cfg 电压窗(hm_cp_calc_vbus 内)。
 	 * 次序刻意在 taper 之后: 降档当拍的新 ichg/ibus 同拍下发,
 	 * 与 CC 的"目标更新→执行"同拍对称——放 taper 前会把降档的
 	 * 执行推迟一拍(5 拍去抖实际拖成 6 拍)。前馈无 OVP 感知封顶:
@@ -1276,9 +1342,7 @@ static enum hm_fchg_state hm_fchg_run_cv(struct hm_fchg_algo *a,
 	 * (cc_step/start_adjust 的增量对象, 有记忆), CV 的目标是每拍
 	 * 现算的前馈(无记忆)——taper 靠"电流设定降→IR 项收小"推动,
 	 * 复用积分器槽位会让两种控制律同槽混居 */
-	vbus = hm_fchg_calc_vbus(a,
-			fchg_min(hm_ctx_vbat_cell(a->ctx), ctx->cms.fv_mv));
-	hm_fchg_apply_vbus(a, vbus, a->ibus_req_ma);
+	hm_fchg_apply(a);	/* CV 态自动走前馈(见 apply 头注) */
 
 	/* 截止: 实测电池电流到 iterm 连续 N 拍, 或请求已压到 iterm。
 	 * ibat >= 0 是硬前提: 系统重载把电池抽成放电时 ibat 为负,
@@ -1424,7 +1488,7 @@ static enum hm_fchg_state hm_fchg_st_fast_req(struct hm_fchg_algo *a)
 {
 	int rc;
 
-	rc = hm_fchg_apply_req(a, a->vbus_req_mv, a->ibus_req_ma, false);
+	rc = hm_fchg_apply(a);
 	if (!rc)
 		rc = fchg_io_wr(a, FCHG_IO_FAST_MODE, 1);//default: pps enable.
 
@@ -1806,6 +1870,7 @@ void hm_fchg_sm_init(struct hm_fchg_algo *a)
 	a->proto = -1;
 	a->proto_req = FCHG_PROTO_PPS;	/* 引擎未下发前的防御缺省 */
 	a->caps = (struct fchg_proto_caps){ };
+	a->src = (struct fchg_src_pdo){ };
 	a->last_req_jf = 0;
 
 	a->fast_enter_retry = 0;

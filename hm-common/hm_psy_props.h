@@ -57,7 +57,10 @@ enum hm_power_supply_property {
 	HM_POWER_SUPPLY_PROP_OTG_SESSION,	/* int: OTG 供电会话 0/1 (写: 主充驱动在 BOOST_EN 下发前/撤销后同步通知 usb psy。框架收到 1 立即关充电+撤挂起+压制 VBUS 假插入, 收到 0 撤票恢复; 与 VBUS 采样异步, 保证 5V 出来之前主充已处于安全态。OTG 开关本身只有 "usb-otg-vbus" regulator 一个入口(extcon HOST), 本属性只做会话同步) */
 	HM_POWER_SUPPLY_PROP_OTG_OUT_ON,	/* int: OTG 输出当前是否开着 0/1 (读: 主充 psy, = BOOST_EN 已下发成功且未被回滚, 纯内存快照不读寄存器; hm-charger 在 VBUS 采样路径做兜底判源, 主充驱动未通知到框架时用) */
 	HM_POWER_SUPPLY_PROP_RAW_SOC,
-	HM_POWER_SUPPLY_PROP_BAT_ID,	/* int: 电池 ID(battery psy, ID 通道接入前恒 0), 无单位 */	/* int: 原始 soc 百分比 (battery psy; 写: 算法模块推入) */
+	HM_POWER_SUPPLY_PROP_BAT_ID,	/* int: 电池 ID(battery psy, ID 通道接入前恒 0), 无单位 */
+	HM_POWER_SUPPLY_PROP_SERIES_CELLS,	/* int: 串联电芯数(battery psy, 只读: 1=单电芯 2=串联双电芯;
+						 * 静态方案属性, DT 提供——快充算法据此区分端子电压语义:
+						 * 2S 下 vbat 为堆叠电压, 窗口/前馈按电芯数换算), 无单位 */	/* int: 原始 soc 百分比 (battery psy; 写: 算法模块推入) */
 	HM_POWER_SUPPLY_PROP_JEITA_ZONE,	/* int: JEITA 分区, enum hm_jeita_zone(定义见本头; battery 侧
 						 * 预留未实现——读之 -EINVAL, 温度分区当前经主充 psy 的
 						 * TSBAT_ZONE 取; 若 battery 侧做算法分区再实现本口) */
@@ -103,6 +106,7 @@ enum hm_power_supply_property {
 	HM_POWER_SUPPLY_PROP_REG_RST,	/* 写: 软复位(1=触发; cp 驱动复位后自动重放 init 配置与解锁序列, 复位期间硬件按 POR 保护值工作), 无单位 */
 	HM_POWER_SUPPLY_PROP_CP_EFF_PCT,	/* int: 2:1 折算效率%(80~100, 100=理想), 芯片特性随泵 DT 标定, fchg 折算消费; 只读, 无单位 */
 	HM_POWER_SUPPLY_PROP_CP_FAST_EXIT,	/* 写: 快充退场硬件初始化(1=触发: CHG_EN=0 + 变比/输入侧阈值回 DT 2:1 标定——收掉 1:1 会话留下的旁路口径, fchg 退场/拔线路径调用; 停泵未完成返回 -EBUSY, 幂等可重试), 无单位 */
+	HM_POWER_SUPPLY_PROP_SRC_CAPS_PTR,	/* GET: 协议适配器源能力查询(strval 携带 struct fchg_src_caps 指针, 适配器同步填充后返回; 各协议适配器 psy(ufcs/scp/pe)实现——PPS 走 tcpc 的 TCPC_INFO_PTR 不经本属性; 值域同 fchg io 域的 struct fchg_src_pdo; 内核专用) */	/* 写: 快充退场硬件初始化(1=触发: CHG_EN=0 + 变比/输入侧阈值回 DT 2:1 标定——收掉 1:1 会话留下的旁路口径, fchg 退场/拔线路径调用; 停泵未完成返回 -EBUSY, 幂等可重试), 无单位 */
 
 	/* ---- typec/PD 域接口 (平台胶水 psy "hm_tcpc", hm-fchg/hm_mtk_tcpc) ----
 	 * PD/PPS 的执行在平台 tcpc 侧(见 hm_chg_proto 说明), 该 psy 是协议栈

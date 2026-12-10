@@ -35,6 +35,7 @@
 #include "hm_psy.h"
 #include "voter.h"
 #include "hm_fchg_sm.h"
+#include "hm_tcpc.h"
 
 #include <linux/jiffies.h>
 #include <linux/ktime.h>
@@ -317,6 +318,81 @@ static int fchg_be_ichg(void *priv)
 	return hm_vot_effective(HM_VOT_ICHG);
 }
 
+/* ---- 源 PDO 列表: 按会话协议路由到对应适配器 ----
+ * 各协议的获取通道:
+ *   PPS  → tcpc psy 的 TCPC_INFO_PTR(既有指针载荷, 含 APDO 表)
+ *   UFCS → ufcs 适配器 psy 的 SRC_CAPS_PTR(通用源能力口)
+ *   SCP  → scp 适配器 psy 的 SRC_CAPS_PTR(同上)
+ *   PE   → 无连续调压档(离散 5/9/12V), 不报源能力(核退 DT 窗)
+ * 失败/空表 = 未知, 核退回 DT 静态窗(兼容未实现上报的适配器骨架) */
+
+/* PPS: tcpc 快照 -> APDO 表(含限功率折算) */
+static int fchg_src_pps_get(struct fchg_glue *g,
+		struct fchg_src_caps *out)
+{
+	struct power_supply *tcpc_psy = NULL;
+	struct hm_tcpc_info info = { };
+	union power_supply_propval val = {
+		.strval = (const char *)&info,
+	};
+	int i;
+
+	if (hm_psy_get_by_name(&tcpc_psy, HM_PSY_TCPC))
+		return -ENODEV;
+	if (hm_psy_get_prop(tcpc_psy, HM_POWER_SUPPLY_PROP_TCPC_INFO_PTR,
+			&val))
+		return -ENODATA;
+
+	out->nr = 0;
+	for (i = 0; i < info.nr_apdo_pdo && out->nr < FCHG_SRC_PDO_MAX; i++) {
+		const struct hm_pd_pdo *p = &info.apdo_pdo[i];
+		struct fchg_src_pdo *o = &out->pdo[out->nr];
+
+		o->min_mv = p->min_mv;
+		o->max_mv = p->max_mv;
+		/* PPS 限功率档: ma 不可信, 按 pdp(W) 折算 */
+		o->max_ma = p->ma;
+		if (p->pwr_limit && p->max_mv > 0)
+			o->max_ma = info.pdp * 1000 * 1000 / p->max_mv;
+		out->nr++;
+	}
+	return out->nr > 0 ? 0 : -ENODATA;
+}
+
+/* UFCS/SCP: 适配器 psy 的通用源能力口(strval 指针载荷,
+ * 契约同 fchg_src_pdo; 适配器实现后自动接入, 骨架期回 -ENOSYS) */
+static int fchg_src_adapter_get(struct fchg_glue *g,
+		struct fchg_src_caps *out)
+{
+	struct power_supply *adp = fchg_adapter_psy(g);
+	union power_supply_propval val = {
+		.strval = (const char *)out,
+	};
+
+	if (!adp)
+		return -ENODEV;
+	if (hm_psy_get_prop(adp, HM_POWER_SUPPLY_PROP_SRC_CAPS_PTR,
+			&val))
+		return -ENODATA;
+	return out->nr > 0 ? 0 : -ENODATA;
+}
+
+static int fchg_be_src_pdo_get(void *priv, struct fchg_src_caps *out)
+{
+	struct fchg_glue *g = priv;
+
+	switch (g->session_proto) {
+	case FCHG_PROTO_PPS:
+		return fchg_src_pps_get(g, out);
+	case FCHG_PROTO_UFCS:
+	case FCHG_PROTO_SCP:
+		return fchg_src_adapter_get(g, out);
+	default:
+		/* PE: 离散电压档, 无连续调压——核退 DT 窗 */
+		return -ENOSYS;
+	}
+}
+
 static const struct hm_fchg_io fchg_io_backend = {
 	.priv		= NULL,		/* probe 时回填 */
 	.now_ms		= fchg_be_now_ms,
@@ -325,6 +401,7 @@ static const struct hm_fchg_io fchg_io_backend = {
 	.wr		= fchg_be_wr,
 	.vote_suspend	= fchg_be_vote,
 	.effective_ichg	= fchg_be_ichg,
+	.src_pdo_get	= fchg_be_src_pdo_get,
 };
 
 /************************** psy 接口 **************************/

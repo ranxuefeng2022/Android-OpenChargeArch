@@ -144,6 +144,10 @@ struct bat_chip {
 	struct notifier_block	nb;	/* 事件总线订阅(HRESET 开窗) */
 	int			charge_full_mah;
 	int			charge_full_design_mah;
+	int			series_cells;	/* 串联电芯数(DT, 1=单电芯 2=串联双电芯):
+						 * 静态方案属性, 不参与刷新链; 经 psy
+						 * SERIES_CELLS 给引擎透传到快充
+						 * 算法(端子电压语义随它变) */
 	int			cycle_count;
 	int			bat_id;
 	int			technology;
@@ -550,6 +554,13 @@ static void bat_parse_dt(struct bat_chip *chip)
 	if (!chip->charge_full_design_mah)
 		chip->charge_full_design_mah = 5000;
 
+	/* 串联电芯方案: 1=单电芯(缺省) 2=串联双电芯(2S, 端子电压为
+	 * 堆叠电压)。静态方案属性, 引擎透传给快充算法换算电压语义 */
+	of_property_read_u32(chip->dev->of_node, "hm,series-cells",
+			(u32 *)&chip->series_cells);
+	if (chip->series_cells != 2)
+		chip->series_cells = 1;
+
 	/* 电压/电流/温度数据源: "fg"(缺省)/"primary", 见 enum
 	 * bat_meas_src; 选 fg 但 psy 不可达/读数越界时 getter 内
 	 * 自动回退 primary */
@@ -677,6 +688,10 @@ static int bat_get_prop(struct power_supply *psy,
 			break;
 		case HM_POWER_SUPPLY_PROP_BAT_ID:
 			val->intval = chip->bat_id;
+			break;
+		case HM_POWER_SUPPLY_PROP_SERIES_CELLS:
+			/* 串联电芯数(DT 静态方案属性): 1=单电芯 2=2S */
+			val->intval = chip->series_cells;
 			break;
 		case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
 			/* 电量上限(电池保护): 0=未启用; 标准属性(sysfs

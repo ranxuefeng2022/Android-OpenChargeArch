@@ -43,6 +43,8 @@ struct fake {
 				 * (仿真 set_mode/fast_exit 的副作用; 输入侧
 				 * 阈值已非核的 io prop, 归驱动管) */
 	int		drv_ibus_ocp;
+	int		src_nr;		/* 脚本化源 PDO 列表条数(0=未知) */
+	int		src_min_mv[2], src_max_mv[2], src_max_ma[2];
 };
 
 static unsigned long fake_now(void *priv) { return ((struct fake *)priv)->now_ms; }
@@ -119,6 +121,20 @@ static int fake_vote(void *priv, bool en)
 
 static int fake_ichg(void *priv) { return ((struct fake *)priv)->eff_ichg; }
 
+static int fake_src_cap(void *priv, struct fchg_src_caps *out)
+{
+	struct fake *f = priv;
+	int i;
+
+	out->nr = f->src_nr;
+	for (i = 0; i < f->src_nr && i < FCHG_SRC_PDO_MAX; i++) {
+		out->pdo[i].min_mv = f->src_min_mv[i];
+		out->pdo[i].max_mv = f->src_max_mv[i];
+		out->pdo[i].max_ma = f->src_max_ma[i];
+	}
+	return 0;
+}
+
 /* 写日志查询: 最后一次匹配的写值; 没写过返回 0 */
 static int fake_wr_find(struct fake *f, int prop, int *val)
 {
@@ -175,6 +191,7 @@ static void h_init(struct h *h)
 		.wr		= fake_wr,
 		.vote_suspend	= fake_vote,
 		.effective_ichg	= fake_ichg,
+		.src_pdo_get	= fake_src_cap,
 	};
 	h->a.io = &h->io;
 
@@ -210,6 +227,7 @@ static void h_init(struct h *h)
 		.bat = {
 			.vbat_mv = 4000, .ibat_ma = 4000,
 			.batt_r_mohm = 50, .tbat = 250,
+			.series_cells = 1,
 		},
 		.cms = {
 			.fv_mv = 4500, .iterm_ma = 300,
@@ -1539,6 +1557,103 @@ static void t27_cc_isys_trim(void)
 	CHECK(h.a.state == HM_FCHG_ST_CC, "session healthy");
 }
 
+/* ---- T28: 串联双电芯(2S)闸门——直充不入场, 交主充 ---- */
+static void t28_series_cells_gate(void)
+{
+	struct h h;
+
+	h_init(&h);
+	h.ctx.bat.series_cells = 2;
+	/* fv 按堆叠口径(2S 语义: 2×4400): 2×8800 的 VBUS 需求
+	 * 够不着 11V 窗 → 窗口 sanity 拒绝 */
+	h.ctx.cms.fv_mv = 8800;
+
+	/* 任意条件(限流/温度/协议全正常)下 precheck 都否决 */
+	h.fk.now_ms += 1000; step(&h);
+	h.fk.now_ms += 5000; step(&h);
+	CHECK(h.a.state == HM_FCHG_ST_IDLE, "2S gated: %s", st(&h));
+	CHECK(fake_wr_count(&h.fk, FCHG_IO_CP_CHG_EN) == 0,
+			"pump never touched");
+}
+
+/* ---- T29: 源能力前置钳位——泵窗 ∩ APDO 包络, 电流随源封顶 ---- */
+static void t29_src_cap_clamp(void)
+{
+	struct h h;
+
+	/* 源: 5.0~9.0V / 2.5A; DT 泵窗: 7~11V -> 交集 [7000, 9000] */
+	h_init(&h);
+	h.fk.src_nr = 1;
+	h.fk.src_min_mv[0] = 5000;
+	h.fk.src_max_mv[0] = 9000;
+	h.fk.src_max_ma[0] = 2500;
+
+	step(&h);	CHECK(h.a.state == HM_FCHG_ST_SUSPEND, "precheck");
+	CHECK(h.a.vbus_req_mv <= 9000, "first req <= src max: %d",
+			h.a.vbus_req_mv);
+	CHECK(h.a.ibus_req_ma <= 2500, "ibus capped by src: %d",
+			h.a.ibus_req_ma);
+	CHECK(h.fk.eff_ichg == 6000, "policy limit untouched");
+
+	/* 源上界生效: PUMP_EN 实测 9200 > 9000(OVP 折算也是 9000,
+	 * 但源窗收紧后 fchg_vbus_hi=9000, 微调往下走而不是往上) */
+	step(&h);	/* FAST_REQ */
+	step(&h);	/* PUMP_EN */
+	h.fk.rd_val[FCHG_IO_CP_VBUS_MV] = 8600;
+	h.fk.now_ms += 1000; step(&h);
+	CHECK(h.a.state == HM_FCHG_ST_CC || h.a.state == HM_FCHG_ST_PUMP_EN,
+			"in src window: %s", st(&h));
+
+	/* 对照: 源未知(缺省)退 DT 窗——8600 同样受理起振, 行为一致 */
+	h_init(&h);
+	step(&h); step(&h);
+	h.fk.rd_val[FCHG_IO_CP_VBUS_MV] = 8600;
+	h.fk.now_ms += 1000; step(&h);	/* FAST_REQ -> PUMP_EN */
+	step(&h);			/* 受理 */
+	step(&h);			/* 起振确认 -> CC */
+	CHECK(h.a.state == HM_FCHG_ST_CC, "unknown src: dt window: %s",
+			st(&h));
+}
+
+/* ---- T30: 2S + 高压 PDO 预设——选档落 20V 档, 直充可跑 ---- */
+static void t30_series_dual_cell_preset(void)
+{
+	struct h h;
+
+	/* 2S 板预设: vbus 窗 14~18V(泵/板按高压设计), 堆叠 fv 8600
+	 * (2×4300), vbat=堆叠 7400; 源报两条 PDO: 5~11V/3A 与
+	 * 5.9~20V/5A——14~18V 窗与 20V 档交集最大, 选它 */
+	h_init(&h);
+	h.ctx.bat.series_cells = 2;
+	h.ctx.cms.fv_mv = 8600;
+	h.ctx.bat.vbat_mv = 7400;
+	h.a.cfg.vbus_min_mv = 14000;
+	h.a.cfg.vbus_max_mv = 18000;
+	h.fk.rd_val[FCHG_IO_CP_VBAT_OVP_MV] = 9100;	/* 堆叠 OVP-50 折算 2×9050 */
+	h.fk.src_nr = 2;
+	h.fk.src_min_mv[0] = 3300;	h.fk.src_max_mv[0] = 11000;
+	h.fk.src_max_ma[0] = 3000;
+	h.fk.src_min_mv[1] = 5900;	h.fk.src_max_mv[1] = 20000;
+	h.fk.src_max_ma[1] = 5000;
+
+	step(&h);	CHECK(h.a.state == HM_FCHG_ST_SUSPEND, "precheck 2S");
+	/* 选档命中 20V 档: 电流封顶 5A(非 3A), 首笔 ≥ 2×7400 */
+	CHECK(h.a.src.max_mv == 20000, "20V pdo selected: %d",
+			h.a.src.max_mv);
+	CHECK(h.a.ibus_req_ma <= 5000, "ibus by 20V pdo: %d",
+			h.a.ibus_req_ma);
+	CHECK(h.a.vbus_req_mv >= 14800, "stack ff: %d", h.a.vbus_req_mv);
+
+	/* PUMP_EN: 喂 16V 实测(窗 [14800+ 起, 2×9050]) -> 受理 */
+	step(&h);	/* FAST_REQ */
+	step(&h);	/* PUMP_EN */
+	h.fk.rd_val[FCHG_IO_CP_VBUS_MV] = 16000;
+	h.fk.now_ms += 1000; step(&h);
+	step(&h);
+	CHECK(h.a.state == HM_FCHG_ST_CC || h.a.state == HM_FCHG_ST_PUMP_EN,
+			"2S session runs: %s", st(&h));
+}
+
 int main(void)
 {
 	t1_full_session();
@@ -1570,6 +1685,9 @@ int main(void)
 	t23_flip_stop_fail();
 	t26_start_window_hw_basis();
 	t27_cc_isys_trim();
+	t28_series_cells_gate();
+	t29_src_cap_clamp();
+	t30_series_dual_cell_preset();
 
 	printf("%d checks, %d failures\n", g_checks, g_fails);
 	return g_fails ? 1 : 0;

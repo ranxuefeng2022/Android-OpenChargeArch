@@ -84,8 +84,12 @@ struct hm_chg_ctx {
 					 * chg_disable + 引擎快充门同判据关 */
 	int								bat_cycle;	/* 循环次数(CYCLE_COUNT) */
 	int								bat_id;		/* 电池 ID(BAT_ID) */
+	int								series_cells;	/* 串联电芯数(静态方案属性, battery psy
+							 * 透传): 1=单电芯 2=串联双电芯(2S)——
+							 * vbat 为堆叠电压, 消费方(fchg)据此
+							 * 换算电压语义 */
 	int								chg_status;	/* 充电状态(STATUS), POWER_SUPPLY_STATUS_* */
-	unsigned long				meas_ms;	/* 电池侧采集成功时刻(jiffies 毫秒域,
+	unsigned long					meas_ms;	/* 电池侧采集成功时刻(jiffies 毫秒域,
 					 * 引擎仅在 battery psy 读链成功时刷新;
 					 * 消费方(fchg)以此为新鲜度判据——冻结的
 					 * vbat 会让 CV 永不触发, 陈旧即退场 */
@@ -129,8 +133,11 @@ struct hm_chg_ctx {
 };
 
 /*
- * 电芯电压(IR 补偿后)的统一取数口径: cms 算的 vbat_cell_mv 优先,
+ * 电池电压(IR 补偿后)的统一取数口径: cms 算的 vbat_cell_mv 优先,
  * 未算出(0, R 未标定或 cms 未跑)时回退端子电压 vbat_mv。
+ * 串联双电芯(2S)约定: vbat_mv 即堆叠电压(两颗电芯串联的端子
+ * 实测), vbat_cell_mv/fv_mv/R 均按堆叠口径标定——全程不乘除
+ * 电芯数, 单电芯公式原样适用。
  * 策略层(CV 进入/SOC 拐点/低电硬底)统一走本口径; 保护判据(OVP/
  * FFC 防呆/端子硬顶)仍用原始 vbat_mv——保护必须看实测, 不能看
  * 模型估计值。
@@ -140,6 +147,7 @@ static inline int hm_ctx_vbat_cell(const struct hm_chg_ctx *ctx)
 	return ctx->cms.vbat_cell_mv > 0 ?
 		ctx->cms.vbat_cell_mv : ctx->bat.vbat_mv;
 }
+
 
 /*
  * 快充算法步进载荷(hm_chg_engine -> fchg_algo_psy, 每拍一写)

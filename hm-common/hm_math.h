@@ -22,6 +22,23 @@
 #define __HM_MATH_H__
 
 /* 向上取整除(内核 DIV_ROUND_UP 的无宏版本, 正数域等价) */
+
+/* 二参取小/大(内核 min/max 的无宏版本, 防重复展开) */
+static inline int hm_min(int a, int b)
+{
+	return a < b ? a : b;
+}
+
+static inline int hm_max(int a, int b)
+{
+	return a > b ? a : b;
+}
+
+/* 三参钳位(内核 clamp 的无宏版本): v 落入 [lo, hi] */
+static inline int hm_clamp(int v, int lo, int hi)
+{
+	return hm_min(hm_max(v, lo), hi);
+}
 static inline int hm_round_up_div(int n, int d)
 {
 	return (n + d - 1) / d;
@@ -81,30 +98,28 @@ static inline int hm_fchg_nl_step_mv(int error_ma)
 	return 40;
 }
 
-/* ---- 2:1 电荷泵折算(fchg 域) ----
- * 电池电流 → 适配器电流: Iin = Iout / (2 × η), 向上取整(保守:
- * 请求侧多要一点, 源端 CC 先到, 不欠流); 结果按 IBUS 请求上限
- * 封顶——目标不可超过源能给的电流, 避免积分器顶着物理上限爬。
- * eff_pct: 泵效率百分数(100 = 理想), 非正值按 100 兜底。
+/* ---- 电荷泵折算(fchg 域, ratio 感知) ----
+ * 电池电流 → 适配器电流, 按变比折算:
+ *   ratio=2(电荷泵): Iin = ceil(Iout × 100 / (2 × η)), η 为泵效率
+ *   ratio=1(直通):  Iin = Iout(导通管无开关损耗, 效率不参与)
+ * 向上取整(保守: 请求侧多要一点, 源端 CC 先到, 不欠流);
+ * 结果按 IBUS 请求上限封顶——目标不可超过源能给的电流。
+ * eff_pct: 泵效率百分数(100 = 理想), ratio<=1 时不消费, 非正值
+ * 按 100 兜底。
  */
-static inline int hm_cp_ichg_to_ibus_ma(int ichg_ma, int eff_pct,
+static inline int hm_cp_ichg_to_ibus(int ichg_ma, int eff_pct, int ratio,
 		int ibus_max_ma)
 {
-	int eff = eff_pct > 0 ? eff_pct : 100;
-	int ibus = hm_round_up_div(ichg_ma * 100, 2 * eff);
+	int ibus;
 
-	if (ibus > ibus_max_ma)
-		ibus = ibus_max_ma;
-	return ibus;
-}
+	if (ratio <= 1) {
+		ibus = ichg_ma;		/* 直通: 无变比无效率项 */
+	} else {
+		int eff = eff_pct > 0 ? eff_pct : 100;
 
-/* ---- 1:1 直通(bypass)折算(fchg 域) ----
- * 旁路模式导通管直通: Iin = Iout(无变比, FET 导通损耗近似无流损),
- * 只按 IBUS 请求上限封顶(1:1 下 IBUS=IBAT, 适配器电流能力是硬边界)。
- */
-static inline int hm_cp_ichg_to_ibus_1t1_ma(int ichg_ma, int ibus_max_ma)
-{
-	return ichg_ma > ibus_max_ma ? ibus_max_ma : ichg_ma;
+		ibus = hm_round_up_div(ichg_ma * 100, ratio * eff);
+	}
+	return hm_min(ibus, ibus_max_ma);
 }
 
 /* 前馈裕量: 让泵有调节余量而不是顶在折返点上(mV, 编译期常量,
@@ -112,53 +127,26 @@ static inline int hm_cp_ichg_to_ibus_1t1_ma(int ichg_ma, int ibus_max_ma)
 #define HM_FCHG_VBUS_MARGIN_MV	50
 
 /*
- * 2:1 泵目标 VBUS 前馈估算(fchg 域):
- *   Vbus = 2 × (Vcell + Ichg × R_batt) + Iin × R_cable + 裕量
+ * 目标 VBUS 前馈估算(fchg 域, ratio 感知):
+ *   Vbus = ratio × (Vcell + Ichg × R_batt) + Iin × R_cable + 裕量
+ *   其中 Iin = ceil(Ichg / ratio)——电池侧 IR 折到输入侧要乘变比,
+ *   线缆压降只作用在输入侧电流上(1:1 全电流, 2:1 半电流, 这是
+ *   两模式前馈的本质差异);
  *   - vcell 必须是电芯(IR 补偿后)电压, 不能传端子实测电压,
  *     否则电池侧 IR 压降会被重复计算一次;
- *   - Iin 用 Ichg / 2 近似(2:1 理想关系), 线缆压降只作用在输入侧;
- *   - 最后按 [vbus_min, vbus_max] 钳位(手写钳位不依赖内核 clamp)。
+ *   - 最后按 [vbus_min, vbus_max] 钳位。
  */
-static inline int hm_cp_calc_vbus_mv(int vcell_mv, int ichg_ma,
-		int r_batt_mohm, int r_cable_mohm,
+static inline int hm_cp_calc_vbus(int vcell_mv, int ichg_ma,
+		int r_batt_mohm, int r_cable_mohm, int ratio,
 		int vbus_min_mv, int vbus_max_mv)
 {
-	int ibus_ma = hm_round_up_div(ichg_ma, 2);
+	int ibus_ma = hm_round_up_div(ichg_ma, ratio);
 	int vbus;
 
-	vbus = 2 * vcell_mv + 2 * ichg_ma * r_batt_mohm / 1000 +
+	vbus = ratio * vcell_mv + ratio * ichg_ma * r_batt_mohm / 1000 +
 		ibus_ma * r_cable_mohm / 1000 + HM_FCHG_VBUS_MARGIN_MV;
 
-	if (vbus < vbus_min_mv)
-		vbus = vbus_min_mv;
-	if (vbus > vbus_max_mv)
-		vbus = vbus_max_mv;
-	return vbus;
-}
-
-/*
- * 1:1 直通(bypass)模式目标 VBUS 前馈估算(fchg 域):
- *   Vbus = Vcell + Ichg × (R_batt + R_cable) + 裕量
- *   - 1:1 下 IBUS = Ichg, 线缆压降按全电流作用(2:1 时只有一半
- *     电流走线缆, 这是两模式前馈的本质差异);
- *   - 电池侧与线缆侧合并成一项: 对适配器而言总回路阻抗就是
- *     两者之和(1:1 无变比折算);
- *   - vcell 同样必须是 IR 补偿后的电芯电压;
- *   - 钳位窗是 bypass 专属窗(约 3.4~4.9V), 与 2:1 的 7~11V 窗
- *     由消费方(fchg_vbus_lo/hi)按会话模式选择。
- */
-static inline int hm_cp_calc_vbus_1t1_mv(int vcell_mv, int ichg_ma,
-		int r_batt_mohm, int r_cable_mohm,
-		int vbus_min_mv, int vbus_max_mv)
-{
-	int vbus = vcell_mv + ichg_ma * (r_batt_mohm + r_cable_mohm) / 1000 +
-		HM_FCHG_VBUS_MARGIN_MV;
-
-	if (vbus < vbus_min_mv)
-		vbus = vbus_min_mv;
-	if (vbus > vbus_max_mv)
-		vbus = vbus_max_mv;
-	return vbus;
+	return hm_clamp(vbus, vbus_min_mv, vbus_max_mv);
 }
 
 #endif /* __HM_MATH_H__ */

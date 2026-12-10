@@ -201,6 +201,11 @@ static void hm_chg_engine_collect(struct hm_chg_engine_chip *chip)
 				POWER_SUPPLY_PROP_CYCLE_COUNT, &s->bat.bat_cycle);
 		hm_psy_read_int(chip->bat_psy,
 				HM_POWER_SUPPLY_PROP_BAT_ID, &s->bat.bat_id);
+		/* 串联电芯数(静态方案属性): 与 bat_id 同性质, 每拍取
+		 * 保持 ctx 完整——快充算法的电压语义换算消费 */
+		hm_psy_read_int(chip->bat_psy,
+				HM_POWER_SUPPLY_PROP_SERIES_CELLS,
+				&s->bat.series_cells);
 	}
 }
 
