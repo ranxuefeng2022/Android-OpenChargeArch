@@ -420,9 +420,17 @@ static int hm_fchg_pick_ichg(struct hm_fchg_algo *a)
 	ichg = fchg_min(ichg, a->cfg.ichg_max_ma);
 
 	/* 1:1 会话电流封顶: 锁定后限流回升不越过(直通路径的电流能力/
-	 * 热设计上限), 也使"越过 enter 阈值回 2:1"的模式振荡无从发生 */
-	if (a->session_bypass)
+	 * 热设计上限), 也使"越过 enter 阈值回 2:1"的模式振荡无从
+	 * 发生。bypass_pump_add > 0(支持双泵 bypass)时, 从泵未确认
+	 * 期间目标封到 bypass_ichg_max / 2(与 2:1 半封顶同构);
+	 * bypass_pump_add = 0(始终单泵)时直接用 bypass_ichg_max */
+	if (a->session_bypass) {
 		ichg = fchg_min(ichg, a->cfg.bypass_ichg_max_ma);
+		if (a->cfg.bypass_pump_add_ibus_ma > 0 &&
+				a->pumps_avail >= 2 && !a->slave_active)
+			ichg = fchg_min(ichg,
+					a->cfg.bypass_ichg_max_ma / 2);
+	}
 
 	/* 双泵板从泵未确认在开关(未加/确认中/已减/判死): 目标封到
 	 * 单泵容量——起步未加泵与判死降级是同一问题的两个相位,
@@ -430,8 +438,11 @@ static int hm_fchg_pick_ichg(struct hm_fchg_algo *a)
 	 * OVP 才停。slave_active 由从泵管理每拍维护(请求在+实测
 	 * 在开关); 加泵门刻意低于本封顶, 目标能爬过门限触发加泵,
 	 * 从泵确认后封顶解除——不构成死锁。对半是同构双泵的
-	 * 合理缺省, 非对称泵将来加 DT 单泵上限细化 */
-	if (a->pumps_avail >= 2 && !a->slave_active)
+	 * 合理缺省, 非对称泵将来加 DT 单泵上限细化。
+	 * bypass 会话不适用: 直通路径电流能力由上面的
+	 * bypass_ichg_max 单独定义(FET 导通, 不经开关电容),
+	 * 半封顶是 2:1 开关电容的单泵概念 */
+	if (!a->session_bypass && a->pumps_avail >= 2 && !a->slave_active)
 		ichg = fchg_min(ichg, a->cfg.ichg_max_ma / 2);
 
 	return ichg;
@@ -509,20 +520,19 @@ static bool hm_fchg_precheck(struct hm_fchg_algo *a)
 	if (ctx->usb.tboard > a->cfg.tboard_max_dc)
 		return false;
 
+	/* 会话模式初选(迟滞下门): 判据用原始 votable 生效值——与
+	 * CC 重评估同口径(fchg_bypass_reeva 也传 fchg_io_ichg),
+	 * 模式选择看"需求"不看"封顶后能执行多少"(封顶是模式内的
+	 * 执行约束, 不是模式选择依据)。PE 档只有离散高压档调不到
+	 * 电芯水平, 排除 */
+	a->session_bypass = a->cfg.bypass_enter_ma > 0 &&
+			a->proto != FCHG_PROTO_PE &&
+			fchg_io_ichg(a) < a->cfg.bypass_enter_ma;
+
+	/* 模式已定, pick 内部自动施加 bypass 封顶 */
 	ichg = hm_fchg_pick_ichg(a);
 	if (ichg <= 0)
 		return false;
-
-	/* 会话模式初选(迟滞下门, 与 CC/CV 的重评估同判据): 插线即低限流
-	 * (低温/温控等)时直接以 1:1 起会话。判据用未封顶值(session_bypass
-	 * 尚未置位, pick 未走 bypass 封顶); PE 档只有离散高压档调不到
-	 * 电芯水平, 排除(否则请求恒被适配器拒掉空烧 apply 预算)。
-	 * 会话中模式随电流目标迟滞双向重评估(见 fchg_bypass_reeval) */
-	a->session_bypass = a->cfg.bypass_enter_ma > 0 &&
-			a->proto != FCHG_PROTO_PE &&
-			ichg < a->cfg.bypass_enter_ma;
-	if (a->session_bypass)
-		ichg = fchg_min(ichg, a->cfg.bypass_ichg_max_ma);
 
 	/* 源 PDO 选档(会话期, 模式已定): 预设窗 ∩ 最优覆盖——电芯
 	 * 方案经 vbus_req 的堆叠口径参与(见下方首笔计算), 单电芯
@@ -795,19 +805,61 @@ static void hm_fchg_read_meas(struct hm_fchg_algo *a,
 		m->master_faults = (u32)v;
 }
 
-/* ---- 安全门: 温度越界/新增故障/泵停摆/端子硬顶都立即退出 ---- */
-/* ---- 安全门末项: 主泵在开关(带状态的去抖检查, 独立成块) ----
- * 三种"不在开关"分开判:
- *  - CV 末尾欠流停摆: 豁免(电流小于 iterm, 交截止判据收尾;
- *    2:1 与 1:1 会话共用 CV 收尾, 同样适用——1:1 下 IBUS=IBAT,
- *    直通段电流天然比 2:1 低一档);
- *  - 命令位被自清(手册 9.9, 不自恢复): 立即判死不等去抖——
- *    同时兜住 CP_FAULTS OR 锁存位被 master_faults_base 掩码吃掉的情况;
- *  - 其余停振: cp_off_hits 去抖(PPS 调压/UCP 瞬态容错),
- *    连续 N 拍才判真实停泵 */
-static bool fchg_pump_switching_ok(struct hm_fchg_algo *a,
+/* ---- 主泵故障位图检查(fchg_master_pump_ok 的位图半边) ----
+ * 新增位(base 之外)= 硬件已判死: CP_FAULTS OR 锁存, 读清模型下
+ * 事件不会重复上报, 每个新位只看一次。非纯谓词: CV 豁免吸基线、
+ * TSHUT 打标都会动 a。
+ * CV 末尾欠流的 UCP_FALL 吸进基线: iterm 低于 UCP 阈值(~100mA)
+ * 的项目, 判满前输入电流会先跌破阈值, 硬件停泵+锁事件——收尾
+ * 正常形态不是故障, 交截止判据收尾 */
+static bool fchg_master_fault_ok(struct hm_fchg_algo *a,
 		const struct hm_fchg_meas *m)
 {
+	if (!(m->master_faults & ~a->master_faults_base))
+		return true;
+
+	if (a->state == HM_FCHG_ST_CV && m->ibat_ma >= 0 &&
+			m->ibat_ma <= a->ctx->cms.iterm_ma)
+		a->master_faults_base |= m->master_faults &
+				HM_CP_FAULT_IBUS_UCP;
+	if (!(m->master_faults & ~a->master_faults_base))
+		return true;
+
+	hm_info("safety: pump fault 0x%x (base 0x%x)\n",
+			m->master_faults,
+			a->master_faults_base);
+	/* 热关断单独标记: 环境性故障, abort 走冷却退避不烧失败预算
+	 * (泵凉了是能回来干活的) */
+	if (m->master_faults & HM_CP_FAULT_TSHUT &
+			~a->master_faults_base)
+		a->master_pump_thermal = true;
+	return false;
+}
+
+/* ---- 主泵健康检查: 故障位图 + 开关状态(合并自原 safety_ok 故障块) ----
+ * 两路信号都指向同一问题——"泵还能干活吗":
+ *   故障位图: 见上方 fchg_master_fault_ok;
+ *   开关状态: 三种"不在开关"分开判(见下方各分支)。
+ * CV 末尾的共同豁免: 欠流停摆和 UCP_FALL 都是收尾的正常形态
+ * 不是故障, 交截止判据收尾(哲学: "泵停了" ≠ "泵坏了") */
+static bool fchg_master_pump_ok(struct hm_fchg_algo *a,
+		const struct hm_fchg_meas *m)
+{
+	if (!fchg_master_fault_ok(a, m))
+		return false;
+
+	/* ---- 开关状态 ----
+	 * bypass 会话: 直通路径 FET 常通, 无开关活动——
+	 * CP_SWITCHING_STAT 可能是电流阈值检测, 低电流时读 0
+	 * 不代表故障(通道物理在, 只是电流小)。跳过 switching
+	 * 检查, 只看命令位: 硬件保护清 CHG_EN 才是真停。故障
+	 * 位图已在上方检查, 安全网完整 */
+	if (a->session_bypass)
+		return m->master_cp_en;
+
+	/* 命令位被自清(手册 9.9, 不自恢复): 立即判死不等去抖——
+	 * 同时兜住 CP_FAULTS OR 锁存位被 base 掩码吃掉的情况;
+	 * 其余停振: cp_off_hits 去抖(PPS 调压/UCP 瞬态容错) */
 	if (m->master_switching) {
 		a->cp_off_hits = 0;
 		return true;
@@ -864,27 +916,7 @@ static bool hm_fchg_safety_ok(struct hm_fchg_algo *a,
 		return false;
 	}
 
-	if (m->master_faults & ~a->master_faults_base) {
-		/* CV 末尾欠流的 UCP_FALL 吸进基线: iterm 低于
-		 * UCP 阈值(~100mA)的项目, 判满前输入电流会先跌破阈值,
-		 * 硬件停泵+锁事件——这是收尾的正常形态不是故障(与上方
-		 * 欠流停摆豁免同一哲学; 其余故障位不受此影响) */
-		if (a->state == HM_FCHG_ST_CV &&
-				m->ibat_ma >= 0 &&
-				m->ibat_ma <= a->ctx->cms.iterm_ma)
-			a->master_faults_base |= m->master_faults & HM_CP_FAULT_IBUS_UCP;
-		if (m->master_faults & ~a->master_faults_base) {
-			hm_info("safety: pump fault 0x%x (base 0x%x)\n",
-					m->master_faults, a->master_faults_base);
-			/* 热关断单独标记: 环境性故障, abort 走冷却退避不烧
-			 * 失败预算(泵凉了是能回来干活的) */
-			if (m->master_faults & HM_CP_FAULT_TSHUT & ~a->master_faults_base)
-				a->master_pump_thermal = true;
-			return false;
-		}
-	}
-
-	return fchg_pump_switching_ok(a, m);
+	return true;
 }
 
 /* ---- 失败收尾: 计数退避, 连续失败锁到收回放行 ----
@@ -923,7 +955,7 @@ static enum hm_fchg_state hm_fchg_abort(struct hm_fchg_algo *a, bool fault)
  * 不开), 减泵看"确实用不上了"(CV taper 电流自然回落)。
  * 迟滞: add > shed + 余量(DT 钳位保证), 中间带保持现状;
  * 减泵带去抖, 加泵瞬时(需求到了等一拍都是损耗)。 */
-/* ---- 从泵管理 1/4: 故障通道(降级, 不走 abort) ----
+/* ---- 从泵管理 1/3: 故障通道(降级, 不走 abort) ----
  * 返回 false = 已处置(撤回/冷却), 本拍不做其余从泵管理。
  * 两种失败都把锁存位吸进基线防复触发: cp 驱动的 CP_FAULTS 是
  * 读清事件的 OR 锁存(REG_RST 是全局的不能单清从泵), 处置完成后
@@ -957,37 +989,7 @@ static bool fchg_slave_fault_ok(struct hm_fchg_algo *a,
 	return false;
 }
 
-/* ---- 从泵管理 2/4: 双泵失衡(整会话 abort) ----
- * 主从输入电流差持续超阈值(被动均流漂移/单颗退化的慢性征兆,
- * 一热一凉)→ abort(减哪颗都不对: 减轻泵等于重泵全扛)。
- * 从泵电流读 0 = 芯片不暴露, 检测自动关闭 */
-static enum hm_fchg_state fchg_slave_imbal_check(struct hm_fchg_algo *a,
-		const struct hm_fchg_meas *m)
-{
-	int master_ibus, imbal;
-
-	if (!a->slave_active || m->slave_ibus_ma <= 0 ||
-			m->ibus_ma <= m->slave_ibus_ma)
-		return HM_FCHG_ST_KEEP;
-
-	master_ibus = m->ibus_ma - m->slave_ibus_ma;
-	imbal = master_ibus > m->slave_ibus_ma ?
-			master_ibus - m->slave_ibus_ma :
-			m->slave_ibus_ma - master_ibus;
-
-	if (imbal <= a->cfg.pump_imbal_ibus_ma) {
-		a->slave_imbal_hits = 0;
-		return HM_FCHG_ST_KEEP;
-	}
-	if (++a->slave_imbal_hits < FCHG_IMBAL_HITS)
-		return HM_FCHG_ST_KEEP;
-
-	hm_warn("pump imbalance: master=%dmA slave=%dmA, abort\n",
-			master_ibus, m->slave_ibus_ma);
-	return hm_fchg_abort(a, true);
-}
-
-/* ---- 从泵管理 3/4: 起振确认 ----
+/* ---- 从泵管理 2/3: 起振确认 ----
  * 返回 false = 确认未完成或刚撤回(本拍不做加/减判断)。
  * 两种失败分开: 命令位不在(写丢/保护自清, 重写=和保护电路
  * 打架)→ 立即撤回禁再开; 命令位在但不起振(调压/UCP 瞬态)
@@ -1016,12 +1018,21 @@ static bool fchg_slave_confirmed(struct hm_fchg_algo *a,
 	return false;
 }
 
-/* ---- 从泵管理 4/4: 迟滞加减泵(管理本体) ---- */
+/* ---- 从泵管理 3/3: 迟滞加减泵(管理本体) ---- */
 static void fchg_slave_add_shed(struct hm_fchg_algo *a,
 		const struct hm_fchg_meas *m)
 {
-	bool over_add = m->ibus_ma >= a->cfg.pump_add_ibus_ma;
-	bool under_shed = m->ibus_ma <= a->cfg.pump_shed_ibus_ma;
+	/* 模式感知阈值: bypass 下 IBUS=IBAT(无减半), 同样的电池
+	 * 电流对应的 IBUS 读数是 2:1 的两倍——门限值独立标定 */
+	int add_th = a->session_bypass ?
+			a->cfg.bypass_pump_add_ibus_ma :
+			a->cfg.pump_add_ibus_ma;
+	int shed_th = a->session_bypass ?
+			a->cfg.bypass_pump_shed_ibus_ma :
+			a->cfg.pump_shed_ibus_ma;
+	/* add_th=0(缺省: bypass 不做泵管理)时 >= 0 恒真会误加泵 */
+	bool over_add = add_th > 0 && m->ibus_ma >= add_th;
+	bool under_shed = m->ibus_ma <= shed_th;
 
 	if (!a->slave_on && over_add && !a->slave_banned &&
 			!fchg_time_before(fchg_io_now(a),
@@ -1048,37 +1059,65 @@ static void fchg_slave_add_shed(struct hm_fchg_algo *a,
 	}
 }
 
-/* ---- 从泵管理(总调度): 健康三查 + 迟滞加减 ----
+/* ---- 从泵管理(总调度): 健康两查 + 迟滞加减 ----
  * 单泵板整体不参与(pumps_avail<2 首行挡掉, 零开销); 1:1 会话同样
  * 不参与——直通路径电流被 bypass_ichg_max 封顶(单泵路径额定内),
  * 加从泵只多一份空载损耗, 切换序列里也已先收从泵 */
-static enum hm_fchg_state fchg_slave_pump_manage(struct hm_fchg_algo *a,
+static void fchg_slave_pump_manage(struct hm_fchg_algo *a,
 		const struct hm_fchg_meas *m)
 {
-	enum hm_fchg_state ret;
-
-	if (a->pumps_avail < 2 || a->session_bypass)
-		return HM_FCHG_ST_KEEP;
+	/* bypass 会话也参与泵管理(阈值模式感知, 见 add_shed):
+	 * bypass_pump_add = 0 时 add 分支恒假, 等效于不做加泵 */
+	if (a->pumps_avail < 2)
+		return;
 
 	/* 单泵容量封顶的解除条件: 请求在 + 实测在开关(缺一即封) */
 	a->slave_active = a->slave_on && m->slave_switching;
 
 	if (!fchg_slave_fault_ok(a, m))		/* 1: 故障(降级) */
-		return HM_FCHG_ST_KEEP;
+		return;
 
-	ret = fchg_slave_imbal_check(a, m);	/* 2: 失衡(abort) */
-	if (ret != HM_FCHG_ST_KEEP)
-		return ret;
-
-	if (!fchg_slave_confirmed(a, m))	/* 3: 起振确认 */
-		return HM_FCHG_ST_KEEP;
+	if (!fchg_slave_confirmed(a, m))	/* 2: 起振确认 */
+		return;
 
 	/* 测量无效(泵停摆/ADC 失败)时保持现状: 判据全依赖实测 */
 	if (m->ibus_ma <= 0 || !m->master_switching)
+		return;
+
+	fchg_slave_add_shed(a, m);		/* 3: 迟滞加减 */
+}
+
+/* ---- 双泵失衡(整会话 abort): 主从电流差的系统级检查 ----
+ * 不归属任一泵(哪颗漂了都判会话), 挂 active_guard、从泵管理之后:
+ * 主从输入电流差持续超阈值(被动均流漂移/单颗退化的慢性征兆,
+ * 一热一凉)→ abort(减哪颗都不对: 减轻泵等于重泵全扛)。
+ * 排在 manage 之后读当拍刷新的 slave_active: fault shed 同拍
+ * 置 false, 失衡不会对着已处置的从泵再开火。
+ * 从泵电流读 0 = 芯片不暴露, 检测自动关闭 */
+static enum hm_fchg_state fchg_imbal_check(struct hm_fchg_algo *a,
+		const struct hm_fchg_meas *m)
+{
+	int master_ibus, imbal;
+
+	if (!a->slave_active || m->slave_ibus_ma <= 0 ||
+			m->ibus_ma <= m->slave_ibus_ma)
 		return HM_FCHG_ST_KEEP;
 
-	fchg_slave_add_shed(a, m);		/* 4: 迟滞加减 */
-	return HM_FCHG_ST_KEEP;
+	master_ibus = m->ibus_ma - m->slave_ibus_ma;
+	imbal = master_ibus > m->slave_ibus_ma ?
+			master_ibus - m->slave_ibus_ma :
+			m->slave_ibus_ma - master_ibus;
+
+	if (imbal <= a->cfg.pump_imbal_ibus_ma) {
+		a->slave_imbal_hits = 0;
+		return HM_FCHG_ST_KEEP;
+	}
+	if (++a->slave_imbal_hits < FCHG_IMBAL_HITS)
+		return HM_FCHG_ST_KEEP;
+
+	hm_warn("pump imbalance: master=%dmA slave=%dmA, abort\n",
+			master_ibus, m->slave_ibus_ma);
+	return hm_fchg_abort(a, true);
 }
 
 /* ---- CC 一拍: IBUS 目标闭环 + 末尾派发 ----
@@ -1224,7 +1263,7 @@ static enum hm_fchg_state fchg_mode_flip(struct hm_fchg_algo *a,
  * CV 传 taper 后的目标(只降不升, 故上切只会发生在 CC); PE 档
  * 调不到电芯电压, 不下切(precheck 已保证 1:1 会话不会绑在 PE)。
  * 返回 KEEP = 模式不变; PUMP_EN = 已停泵重绑, 交受理/确认重开 */
-static enum hm_fchg_state fchg_bypass_reeval(struct hm_fchg_algo *a,
+static enum hm_fchg_state fchg_bypass_check(struct hm_fchg_algo *a,
 		int ichg_ma)
 {
 	bool want;
@@ -1261,7 +1300,7 @@ static enum hm_fchg_state hm_fchg_run_cc(struct hm_fchg_algo *a,
 		return hm_fchg_abort(a, false);
 	}
 
-	flip = fchg_bypass_reeval(a, fchg_io_ichg(a));
+	flip = fchg_bypass_check(a, fchg_io_ichg(a));
 	if (flip != HM_FCHG_ST_KEEP)
 		return flip;
 
@@ -1301,7 +1340,7 @@ static enum hm_fchg_state hm_fchg_run_cv(struct hm_fchg_algo *a,
 	}
 
 	/* bypass 迟滞重评估(CV 只降不升, 这里只会切向 1:1) */
-	flip = fchg_bypass_reeval(a, a->ichg_req_ma);
+	flip = fchg_bypass_check(a, a->ichg_req_ma);
 	if (flip != HM_FCHG_ST_KEEP)
 		return flip;
 
@@ -1649,13 +1688,19 @@ static enum hm_fchg_state hm_fchg_active_guard(struct hm_fchg_algo *a,
 		return hm_fchg_abort(a, true);
 	}
 
-	/* 安全门(主泵侧): 不过即 abort——短路链, 从泵管理没资格跑
-	 * (退场路径 EXIT_STOP 自会收从泵) */
+	/* 环境安全门: 温度/新鲜度/端子硬顶 */
 	if (!hm_fchg_safety_ok(a, m))
 		return hm_fchg_abort(a, true);
 
-	/* 双泵板: 从泵迟滞加减(单泵零开销); 失衡上抛 abort */
-	return fchg_slave_pump_manage(a, m);
+	/* 主泵健康门: 故障位图 + 开关状态 */
+	if (!fchg_master_pump_ok(a, m))
+		return hm_fchg_abort(a, true);
+
+	/* 从泵管理: 故障降级 + 起振确认 + 迟滞加减(单泵板零开销) */
+	fchg_slave_pump_manage(a, m);
+
+	/* 双泵失衡: 主从电流差的系统级检查(不归属任一泵), abort */
+	return fchg_imbal_check(a, m);
 }
 
 /* cc: IBUS 目标闭环 */

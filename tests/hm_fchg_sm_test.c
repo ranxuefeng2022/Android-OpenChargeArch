@@ -209,6 +209,8 @@ static void h_init(struct h *h)
 		.bypass_return_ma = 2600,
 		.bypass_ichg_max_ma = 3000,
 		.bypass_vbus_min_mv = 3400, .bypass_vbus_max_mv = 4900,
+		.bypass_pump_add_ibus_ma = 0,     /* 缺省: 单泵 bypass */
+		.bypass_pump_shed_ibus_ma = 0,
 	};
 	hm_fchg_sm_init(&h->a);
 	/* 兜底必须在 init 之后写: init 清零该字段, 写在前是死赋值

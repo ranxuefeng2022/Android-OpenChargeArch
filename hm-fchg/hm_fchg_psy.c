@@ -502,6 +502,14 @@ static void hm_fchg_algo_parse_dt(struct fchg_glue *g,
 			(u32 *)&cfg->bypass_vbus_min_mv);
 	of_property_read_u32(np, "hm,fchg-bypass-vbus-max-mv",
 			(u32 *)&cfg->bypass_vbus_max_mv);
+	/* bypass 泵管理缺省不做(单泵 bypass); 配了加泵门即启用
+	 * 双泵 bypass, shed 随之(须留迟滞) */
+	cfg->bypass_pump_add_ibus_ma = 0;
+	cfg->bypass_pump_shed_ibus_ma = 0;
+	of_property_read_u32(np, "hm,fchg-bypass-pump-add-ibus-ma",
+			(u32 *)&cfg->bypass_pump_add_ibus_ma);
+	of_property_read_u32(np, "hm,fchg-bypass-pump-shed-ibus-ma",
+			(u32 *)&cfg->bypass_pump_shed_ibus_ma);
 
 	of_property_read_string(np, "hm,fchg-cp-psy-name",
 			&g->cp_psy_name);
@@ -558,6 +566,18 @@ static void hm_fchg_algo_parse_dt(struct fchg_glue *g,
 	cfg->bypass_vbus_min_mv = clamp(cfg->bypass_vbus_min_mv, 3300, 5000);
 	cfg->bypass_vbus_max_mv = clamp(cfg->bypass_vbus_max_mv,
 			cfg->bypass_vbus_min_mv + 100, 5500);
+	/* bypass 泵管理阈值钳位: add=0 不做(始终单泵); add>0 时
+	 * shed 与 add 之间保 400mA 迟滞, 且不越过 bypass_ichg_max */
+	if (cfg->bypass_pump_add_ibus_ma > 0) {
+		cfg->bypass_pump_add_ibus_ma = clamp(
+				cfg->bypass_pump_add_ibus_ma, 500,
+				cfg->bypass_ichg_max_ma);
+		cfg->bypass_pump_shed_ibus_ma = clamp(
+				cfg->bypass_pump_shed_ibus_ma, 200,
+				cfg->bypass_pump_add_ibus_ma - 400);
+	} else {
+		cfg->bypass_pump_shed_ibus_ma = 0;
+	}
 }
 
 /* ---- suspend 观测: 真机验证项的现场证据 ----

@@ -198,6 +198,9 @@ struct hm_fchg_cfg {
 						 * 电流能力/热设计上限) */
 	int	bypass_vbus_min_mv;	/* 1:1 请求电压窗下限(约电芯水平) */
 	int	bypass_vbus_max_mv;	/* 1:1 请求电压窗上限 */
+	int	bypass_pump_add_ibus_ma;	/* bypass 会话加泵门(实测 IBUS 达到);
+						 * 0 = bypass 不做泵管理(始终单泵) */
+	int	bypass_pump_shed_ibus_ma;	/* bypass 会话减泵门(实测 IBUS 低于) */
 };
 
 /* ---- 一拍测量快照(只在 tick 内使用) ----
